@@ -547,10 +547,10 @@ class KvmService : Service() {
         val w = spanW
         val h = spanH
         val (sx, sy, mx, my) = when (e) {
-            Edge.LEFT -> listOf(-1, -1, 0, (ratio * h).toInt())
-            Edge.RIGHT -> listOf(1, -1, 0, (ratio * h).toInt())
-            Edge.TOP -> listOf(-1, -1, (ratio * w).toInt(), 0)
-            Edge.BOTTOM -> listOf(-1, 1, (ratio * w).toInt(), 0)
+            Edge.LEFT -> listOf(-1, -1, 0, (ratio * h / 2.5f).toInt())
+            Edge.RIGHT -> listOf(1, -1, 0, (ratio * h / 2.5f).toInt())
+            Edge.TOP -> listOf(-1, -1, (ratio * w / 2.5f).toInt(), 0)
+            Edge.BOTTOM -> listOf(-1, 1, (ratio * w / 2.5f).toInt(), 0)
         }
         when (e) {
             Edge.LEFT -> { px = 0f; py = ratio * h }
@@ -606,8 +606,6 @@ class KvmService : Service() {
                 screenH,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
@@ -766,7 +764,7 @@ class KvmService : Service() {
         placing = false
         try {
             priv?.mouseReport(0, 0, 0, 0, 0)
-            priv?.mousePlace(1, 1, 0, 0)
+            priv?.mousePlace(1, -1, 0, 0)
         } catch (_: Throwable) {
         }
         KvmState.setStatus("Seta devolvida ao Mestre")
