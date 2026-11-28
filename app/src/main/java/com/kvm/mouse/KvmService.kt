@@ -684,8 +684,13 @@ class KvmService : Service() {
         }
         try {
             val horizontal = e == Edge.LEFT || e == Edge.RIGHT // entrada pela esquerda/direita: ajusta o Y
+            // Tira o cursor da zona morta da borda/barra de status para a sonda ler imediatamente
+            val inwardX = if (e == Edge.LEFT) 40 else if (e == Edge.RIGHT) -40 else 0
+            val inwardY = if (e == Edge.TOP) 40 else if (e == Edge.BOTTOM) -40 else 0
+            p.mouseReport(0, inwardX, inwardY, 0, 0)
+            Thread.sleep(15)
             val seq0 = probeSeq
-            if (!wakeCursorProbe(p, seq0, horizontal, 250)) {
+            if (!wakeCursorProbe(p, seq0, horizontal, 400)) {
                 KvmState.log("sem leitura do ponteiro: altura aproximada")
                 p.mousePlace(sx, sy, mx, my)
                 return
@@ -764,7 +769,7 @@ class KvmService : Service() {
         placing = false
         try {
             priv?.mouseReport(0, 0, 0, 0, 0)
-            priv?.mousePlace(1, -1, 0, 0)
+            priv?.mousePlace(1, 0, 0, 0)
         } catch (_: Throwable) {
         }
         KvmState.setStatus("Seta devolvida ao Mestre")
