@@ -5,12 +5,12 @@ plugins {
 
 android {
     namespace = "com.kvm.mouse"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.kvm.mouse"
         minSdk = 30
-        targetSdk = 34
+        targetSdk = 35
         versionCode = 14
         versionName = "3.5"
     }

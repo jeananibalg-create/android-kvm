@@ -231,11 +231,15 @@ class KvmService : Service() {
         instance = null
         KvmState.running.value = false
         if (isMaster) abortRemote("Serviço parado") else deactivate()
+        runCatching { priv?.stopRemote() }
+        runCatching { priv?.mouseDestroy() }
         ui.cancel()
         bg.cancel()
         Net.close()
-        strips.forEach { runCatching { wm.removeView(it) } }
-        probe?.let { runCatching { wm.removeView(it) } }
+        strips.forEach { runCatching { wm.removeViewImmediate(it) } }
+        strips.clear()
+        probe?.let { runCatching { wm.removeViewImmediate(it) } }
+        probe = null
         runCatching { unregisterReceiver(screenOn) }
         runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener) }
         runCatching { cpuLock?.release() }
@@ -386,6 +390,7 @@ class KvmService : Service() {
                 if (horizontal) screenH else t,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
