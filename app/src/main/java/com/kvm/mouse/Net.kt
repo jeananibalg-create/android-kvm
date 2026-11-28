@@ -10,14 +10,15 @@ import java.net.SocketAddress
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 
+/** Protocolo binário sobre UDP. Todo pacote começa com 1 byte de tipo. */
 object Proto {
-    const val REPORT: Byte = 1
-    const val ENTER: Byte = 2
-    const val ACK: Byte = 3
-    const val LEAVE: Byte = 4
-    const val RETURN: Byte = 5
-    const val PING: Byte = 6
-    const val HELLO: Byte = 7
+    const val REPORT: Byte = 1 // Mestre -> Escravo: u8 botões, i16 dx, i16 dy, i8 roda, i8 pan
+    const val ENTER: Byte = 2  // Mestre -> Escravo: u8 borda, f32 razão, i32 sessão
+    const val ACK: Byte = 3    // Escravo -> Mestre: i32 sessão
+    const val LEAVE: Byte = 4  // Mestre -> Escravo
+    const val RETURN: Byte = 5 // Escravo -> Mestre
+    const val PING: Byte = 6   // Escravo -> Mestre (keep-alive enquanto ativo)
+    const val HELLO: Byte = 7  // Escravo -> broadcast: nome do modelo (UTF-8)
 }
 
 object Net {
@@ -30,7 +31,7 @@ object Net {
         val s = DatagramSocket(null as SocketAddress?)
         s.reuseAddress = true
         s.broadcast = true
-        runCatching { s.trafficClass = 0x10 }
+        runCatching { s.trafficClass = 0x10 } // IPTOS_LOWDELAY
         s.bind(InetSocketAddress(KvmState.PORT))
         socket = s
         return s
@@ -59,6 +60,7 @@ object Net {
         return b.array()
     }
 
+    // Pacotes de controle são idempotentes: enviados em cópias para sobreviver a perdas.
     fun enter(host: InetAddress, edge: Edge, ratio: Float, session: Int) =
         post(host, frame(Proto.ENTER, 9) { put(edge.ordinal.toByte()); putFloat(ratio); putInt(session) }, 3)
 

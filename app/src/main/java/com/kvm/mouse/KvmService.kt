@@ -54,10 +54,11 @@ class KvmService : Service() {
     companion object {
         const val ACTION_ABORT = "com.kvm.mouse.ABORT"
         private const val CHANNEL = "kvm"
-        private const val EXIT_PUSH = 30f
+        private const val EXIT_PUSH = 30f // empurrão (em unidades do mouse) contra a borda para voltar ao Mestre
 
         @Volatile private var instance: KvmService? = null
 
+        /** Relatório do serviço privilegiado (chame fora da thread principal). */
         fun diagnose(): String {
             val p = instance?.priv
                 ?: return "Serviço parado ou Shizuku não conectado.\nInicie o serviço e autorize o Shizuku."
@@ -68,6 +69,7 @@ class KvmService : Service() {
             }
         }
 
+        /** Simula o mouse tocando a borda, sem depender do hover. */
         fun testEnter(edge: Edge): Boolean = instance?.simulateEnter(edge) ?: false
     }
 
@@ -82,6 +84,7 @@ class KvmService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var mcastLock: WifiManager.MulticastLock? = null
 
+    // ---- Mestre ----
     private val strips = mutableListOf<View>()
     private var screenW = 1080
     private var screenH = 2400
@@ -91,8 +94,8 @@ class KvmService : Service() {
     @Volatile private var pendingSession = 0
     @Volatile private var lastPing = 0L
 
+    // ---- Escravo ----
     @Volatile private var active = false
-    @Volatile private var placing = false
     private var entry: Edge? = null
     private var masterAddr: InetAddress? = null
     private var lastSession = 0
@@ -101,6 +104,7 @@ class KvmService : Service() {
     private var push = 0f
     private var reportsInSession = 0
 
+    // Sonda: janela transparente temporária que lê a posição real do ponteiro durante o posicionamento
     private val mainHandler = Handler(Looper.getMainLooper())
     private var probe: View? = null
     @Volatile private var probeX = 0f
@@ -109,6 +113,7 @@ class KvmService : Service() {
     @Volatile private var spanW = 1080f
     @Volatile private var spanH = 2400f
 
+    // ---- Shizuku ----
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
             .daemon(false).processNameSuffix("kvm").debuggable(false).version(31)
@@ -147,6 +152,7 @@ class KvmService : Service() {
         }
     }
 
+    // Fallback (só se a captura exclusiva falhar): volta a apagar a tela se o mouse a acender.
     private val screenOn = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (remoteActive && !grabbed) runCatching { priv?.sleepScreen() }
@@ -242,6 +248,8 @@ class KvmService : Service() {
         super.onDestroy()
     }
 
+    // ------------------------------------------------------------------ infraestrutura
+
     private fun startInForeground() {
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel(CHANNEL, "Android KVM", NotificationManager.IMPORTANCE_LOW))
@@ -298,6 +306,7 @@ class KvmService : Service() {
         screenW = b.width()
         screenH = b.height()
 
+        // Escravo: soma das larguras das telas ativas (celular + monitor DeX)
         val dm = getSystemService(DisplayManager::class.java)
         val list = dm.displays.filter { it.state == Display.STATE_ON }.ifEmpty { dm.displays.toList() }
         var w = 0
@@ -338,7 +347,7 @@ class KvmService : Service() {
     private fun onPacket(b: ByteBuffer, from: InetAddress) {
         val type = b.get()
         when (type) {
-            Proto.REPORT -> if (!isMaster && active && !placing) onReport(b)
+            Proto.REPORT -> if (!isMaster && active) onReport(b)
             Proto.ENTER -> if (!isMaster) onEnter(from, Edge.entries[b.get().toInt()], b.getFloat(), b.getInt())
             Proto.LEAVE -> if (!isMaster) deactivate()
             Proto.ACK -> if (isMaster) onAck(b.getInt())
@@ -353,6 +362,8 @@ class KvmService : Service() {
         }
     }
 
+    // ------------------------------------------------------------------ MESTRE
+
     private fun rebuildStrips() {
         strips.forEach { runCatching { wm.removeView(it) } }
         strips.clear()
@@ -361,7 +372,7 @@ class KvmService : Service() {
         for ((edge, peer) in KvmState.edges.value) {
             val horizontal = edge == Edge.LEFT || edge == Edge.RIGHT
             val v = View(this)
-            v.pointerIcon = hidden
+            v.pointerIcon = hidden // seta do Mestre invisível enquanto está parada na borda
             v.setOnHoverListener { _, ev ->
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_HOVER_EXIT -> KvmState.armed = true
@@ -429,9 +440,11 @@ class KvmService : Service() {
         pendingSession = SystemClock.elapsedRealtime().toInt() or 1
         Net.enter(peer.host, edge, ratio, pendingSession)
         KvmState.log("ENTER enviado a ${peer.host.hostAddress} (sessão $pendingSession)")
+        // Se o escravo não confirmar, o mouse nunca é preso.
         val session = pendingSession
         ui.launch {
             delay(1500)
+            // compara a sessão: um aviso antigo não pode abortar uma travessia nova
             if (pendingSession == session && remotePeer === peer && !remoteActive) {
                 abortRemote("Escravo não respondeu (sem ACK)")
             }
@@ -465,6 +478,7 @@ class KvmService : Service() {
         }
     }
 
+    /** O escravo devolveu a seta: solta o mouse e acende a tela do Mestre. */
     private fun finishRemote() {
         if (remotePeer == null) return
         remotePeer = null
@@ -486,6 +500,8 @@ class KvmService : Service() {
         Net.leave(p.host)
         KvmState.setStatus(reason)
     }
+
+    // ------------------------------------------------------------------ ESCRAVO
 
     private fun onEnter(from: InetAddress, masterEdge: Edge, ratio: Float, session: Int) {
         if (session == lastSession) {
@@ -510,6 +526,7 @@ class KvmService : Service() {
         }
         lastSession = session
         masterAddr = from
+        KvmState.log("mouse virtual criado; entrando pela borda ${masterEdge.opposite.label} (razão ${"%.2f".format(ratio)})")
         val e = masterEdge.opposite
         entry = e
         val w = spanW
@@ -528,21 +545,17 @@ class KvmService : Service() {
         }
         push = 0f
         reportsInSession = 0
-        placing = true
         active = true
-        Net.ack(from, session)
+        Net.ack(from, session) // o Mestre já pode soltar o mouse; os movimentos esperam o posicionamento terminar
         KvmState.setStatus("Seta do Mestre ativa")
-
-        thread(name = "kvm-place", isDaemon = true) {
-            try {
-                placeCursor(p, e, ratio, sx, sy, mx, my)
-            } catch (t: Throwable) {
-                KvmState.log("erro ao posicionar a seta: ${t.message}")
-            } finally {
-                placing = false
-            }
+        try {
+            placeCursor(p, e, ratio, sx, sy, mx, my)
+        } catch (t: Throwable) {
+            KvmState.log("erro ao posicionar a seta: ${t.message}")
         }
     }
+
+    // ---- posicionamento da seta na mesma altura da saída (malha fechada) ----
 
     private fun onMain(block: () -> Unit) {
         val latch = CountDownLatch(1)
@@ -553,7 +566,7 @@ class KvmService : Service() {
                 latch.countDown()
             }
         }
-        latch.await(250, TimeUnit.MILLISECONDS)
+        latch.await(500, TimeUnit.MILLISECONDS)
     }
 
     private fun showProbe(): Boolean {
@@ -600,53 +613,78 @@ class KvmService : Service() {
 
     private fun waitHover(since: Int, timeoutMs: Long): Boolean {
         val t0 = SystemClock.elapsedRealtime()
-        while (probeSeq == since && SystemClock.elapsedRealtime() - t0 < timeoutMs) Thread.sleep(4)
+        while (probeSeq == since && SystemClock.elapsedRealtime() - t0 < timeoutMs) Thread.sleep(8)
         return probeSeq != since
     }
 
+    /** Espera o ponteiro parar (sem novos eventos por ~50 ms). */
+    private fun waitSettled(maxMs: Long) {
+        val t0 = SystemClock.elapsedRealtime()
+        var last = probeSeq
+        var quiet = 0L
+        while (SystemClock.elapsedRealtime() - t0 < maxMs && quiet < 50) {
+            Thread.sleep(10)
+            val s = probeSeq
+            if (s != last) {
+                last = s
+                quiet = 0
+            } else {
+                quiet += 10
+            }
+        }
+    }
+
+    /**
+     * O Android aplica aceleração ao mouse, então não dá para saber quantos pixels cada movimento vira.
+     * Por isso mede a posição real (sonda) e corrige em até 8 passos, aprendendo o ganho a cada passo.
+     * Sem a permissão "sobrepor apps" no escravo, cai no método aproximado.
+     */
     private fun placeCursor(p: IPrivileged, e: Edge, ratio: Float, sx: Int, sy: Int, mx: Int, my: Int) {
         if (!showProbe()) {
+            KvmState.log("escravo sem permissão de sobrepor apps: altura aproximada")
             p.mousePlace(sx, sy, mx, my)
             return
         }
         try {
-            val horizontal = e == Edge.LEFT || e == Edge.RIGHT
+            val horizontal = e == Edge.LEFT || e == Edge.RIGHT // entrada pela esquerda/direita: ajusta o Y
             val seq0 = probeSeq
+            // 3 px para cada lado, só para obter a primeira leitura do ponteiro
             if (horizontal) {
-                p.mouseReport(0, 0, 2, 0, 0)
-                p.mouseReport(0, 0, -2, 0, 0)
+                p.mouseReport(0, 0, 3, 0, 0)
+                p.mouseReport(0, 0, -3, 0, 0)
             } else {
-                p.mouseReport(0, 2, 0, 0, 0)
-                p.mouseReport(0, -2, 0, 0, 0)
+                p.mouseReport(0, 3, 0, 0, 0)
+                p.mouseReport(0, -3, 0, 0, 0)
             }
-            if (!waitHover(seq0, 300)) {
+            if (!waitHover(seq0, 1500)) {
+                KvmState.log("sem leitura do ponteiro: altura aproximada")
                 p.mousePlace(sx, sy, mx, my)
                 return
             }
-
+            // encosta na borda de entrada (só o eixo da entrada)
             val slamX = if (e == Edge.LEFT) -1 else if (e == Edge.RIGHT) 1 else 0
             val slamY = if (e == Edge.TOP) -1 else if (e == Edge.BOTTOM) 1 else 0
-            if (slamX != 0 || slamY != 0) {
-                p.mousePlace(slamX, slamY, 0, 0)
-                Thread.sleep(15)
-            }
+            p.mousePlace(slamX, slamY, 0, 0)
+            waitSettled(600)
 
             val target = if (horizontal) ratio * screenH else ratio * screenW
-            val t0 = SystemClock.elapsedRealtime()
-
-            while (active && SystemClock.elapsedRealtime() - t0 < 220) {
+            var gain = 1f
+            for (i in 0 until 8) {
                 val cur = if (horizontal) probeY else probeX
                 val err = target - cur
-                if (abs(err) <= 12f) break
-                val step = err.coerceIn(-24f, 24f).toInt()
-                if (step == 0) break
+                if (abs(err) <= 8f) break
+                val send = (err / gain).toInt().coerceIn(-700, 700)
+                if (send == 0) break
                 val seq = probeSeq
-                if (horizontal) p.mouseReport(0, 0, step, 0, 0) else p.mouseReport(0, step, 0, 0, 0)
-                waitHover(seq, 25)
+                if (horizontal) p.mouseReport(0, 0, send, 0, 0) else p.mouseReport(0, send, 0, 0, 0)
+                waitHover(seq, 150)
+                Thread.sleep(30)
+                val moved = (if (horizontal) probeY else probeX) - cur
+                if (abs(moved) > 2f) gain = (moved / send).coerceIn(0.2f, 10f)
             }
-
             val now = if (horizontal) probeY else probeX
             if (horizontal) py = now.coerceIn(0f, spanH) else px = now.coerceIn(0f, spanW)
+            KvmState.log("seta posicionada: alvo ${target.toInt()}, atual ${now.toInt()}")
         } finally {
             hideProbe()
         }
@@ -661,6 +699,7 @@ class KvmService : Service() {
         val e = entry ?: return
         if (reportsInSession++ == 0) KvmState.log("primeiro movimento recebido (dx=$dx, dy=$dy)")
 
+        // Estimativa da posição (o Android aplica aceleração, então é aproximada)
         val nx = px + dx
         val ny = py + dy
         val beyond = when (e) {
@@ -688,10 +727,10 @@ class KvmService : Service() {
         if (m != null) Net.ret(m)
     }
 
+    /** Solta botões e destrói o mouse virtual (o cursor nativo some na hora). */
     private fun deactivate() {
         if (!active) return
         active = false
-        placing = false
         try {
             priv?.mouseReport(0, 0, 0, 0, 0)
             priv?.mouseDestroy()
