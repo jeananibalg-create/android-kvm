@@ -96,6 +96,7 @@ class KvmService : Service() {
 
     // ---- Escravo ----
     @Volatile private var active = false
+    @Volatile private var placing = false
     private var entry: Edge? = null
     private var masterAddr: InetAddress? = null
     private var lastSession = 0
@@ -546,6 +547,7 @@ class KvmService : Service() {
         }
         push = 0f
         reportsInSession = 0
+        placing = true
         active = true
         Net.ack(from, session)
         KvmState.setStatus("Seta do Mestre ativa")
@@ -554,6 +556,9 @@ class KvmService : Service() {
                 placeCursor(p, e, ratio, sx, sy, mx, my)
             } catch (t: Throwable) {
                 KvmState.log("erro ao posicionar a seta: ${t.message}")
+            } finally {
+                push = 0f
+                placing = false
             }
         }
     }
@@ -584,8 +589,8 @@ class KvmService : Service() {
                 false
             }
             val lp = WindowManager.LayoutParams(
-                spanW.toInt().coerceAtLeast(1),
-                spanH.toInt().coerceAtLeast(1),
+                screenW,
+                screenH,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -680,7 +685,7 @@ class KvmService : Service() {
             p.mousePlace(slamX, slamY, 0, 0)
             waitSettled(600)
 
-            val target = if (horizontal) ratio * spanH else ratio * spanW
+            val target = if (horizontal) ratio * screenH else ratio * screenW
             var gain = 1f
             for (i in 0 until 10) {
                 val cur = if (horizontal) probeY else probeX
@@ -710,6 +715,7 @@ class KvmService : Service() {
         val wheel = b.get().toInt()
         val pan = b.get().toInt()
         val e = entry ?: return
+        if (placing) return
         if (reportsInSession++ == 0) KvmState.log("primeiro movimento recebido (dx=$dx, dy=$dy)")
 
         // Estimativa da posição (o Android aplica aceleração, então é aproximada)

@@ -248,7 +248,7 @@ class PrivilegedService : IPrivileged.Stub() {
     /** Mouses = dispositivos com REL_X e REL_Y (de preferência com BTN_LEFT). */
     private fun findMouseNodes(): List<String> {
         val nodes = runCatching { listInputNodes() }.getOrDefault(emptyList())
-            .filter { it.name != UHID_NAME && 0 in it.rel && 1 in it.rel }
+            .filter { it.name != UHID_NAME && !it.name.contains("Multi Control") && 0 in it.rel && 1 in it.rel }
         if (nodes.isEmpty()) return findMouseNodesProc()
         val strict = nodes.filter { BTN_LEFT in it.key }
         return strict.ifEmpty { nodes }.map { it.path }
