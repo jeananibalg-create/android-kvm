@@ -245,10 +245,6 @@ class PrivilegedService : IPrivileged.Stub() {
         buttons = 0
     }
 
-    /**
-     * Nós /dev/input/eventN de mouses: têm REL_X e REL_Y (e de preferência BTN_LEFT).
-     * Kernels Android normalmente NÃO têm o handler "mouse", então não dá para filtrar por ele.
-     */
     /** Mouses = dispositivos com REL_X e REL_Y (de preferência com BTN_LEFT). */
     private fun findMouseNodes(): List<String> {
         val nodes = runCatching { listInputNodes() }.getOrDefault(emptyList())
@@ -329,7 +325,6 @@ class PrivilegedService : IPrivileged.Stub() {
                         }
                         EV_SYN -> if (code == SYN_REPORT && (changed || dx != 0 || dy != 0 || wheel != 0 || pan != 0)) {
                             sendReport(s, addr, port, dx, dy, wheel, pan)
-                            // mudança de botão: repete só o estado (protege o "soltar" contra perda de pacote)
                             if (changed) sendReport(s, addr, port, 0, 0, 0, 0)
                             dx = 0
                             dy = 0
@@ -342,7 +337,7 @@ class PrivilegedService : IPrivileged.Stub() {
             }
         } catch (_: Throwable) {
         } finally {
-            runCatching { Os.close(fd) } // fechar libera a captura exclusiva
+            runCatching { Os.close(fd) }
         }
     }
 
@@ -405,7 +400,6 @@ class PrivilegedService : IPrivileged.Stub() {
         return b.array()
     }
 
-    /** Lê os eventos do kernel. UHID_OPEN = o Android abriu o dispositivo (pronto para receber). */
     private fun drain(dev: UhidDev) {
         val buf = ByteArray(4400)
         val pfd = arrayOf(StructPollfd().also {
@@ -430,11 +424,11 @@ class PrivilegedService : IPrivileged.Stub() {
 
     private fun waitReady(dev: UhidDev) {
         var waited = 0
-        while (!dev.ready && dev.alive && waited < 1500) {
+        while (!dev.ready && dev.alive && waited < 600) {
             Thread.sleep(5)
             waited += 5
         }
-        dev.ready = true // não espera de novo, mesmo se o aviso não chegar
+        dev.ready = true
     }
 
     private fun writeReport(dev: UhidDev, buttons: Int, dx: Int, dy: Int, wheel: Int, pan: Int) {
@@ -470,23 +464,23 @@ class PrivilegedService : IPrivileged.Stub() {
         } while (rx != 0 || ry != 0)
     }
 
-    /** Encosta o cursor na borda de entrada (slam) e depois desloca pela outra borda em passos curtos. */
+    /** Encosta o cursor na borda de entrada (slam) e depois desloca pela outra borda em passos curtos sem aceleração. */
     override fun mousePlace(slamX: Int, slamY: Int, moveX: Int, moveY: Int) {
         val dev = uhid ?: return
         waitReady(dev)
-        repeat(4) {
-            writeReport(dev, 0, slamX * 30000, slamY * 30000, 0, 0)
-            Thread.sleep(3)
+        repeat(3) {
+            writeReport(dev, 0, slamX * 20000, slamY * 20000, 0, 0)
+            Thread.sleep(2)
         }
         var rx = moveX
         var ry = moveY
         while ((rx != 0 || ry != 0) && dev.alive) {
-            val sx = rx.coerceIn(-48, 48)
-            val sy = ry.coerceIn(-48, 48)
+            val sx = rx.coerceIn(-24, 24)
+            val sy = ry.coerceIn(-24, 24)
             writeReport(dev, 0, sx, sy, 0, 0)
             rx -= sx
             ry -= sy
-            Thread.sleep(2)
+            Thread.sleep(1)
         }
     }
 
@@ -502,7 +496,7 @@ class PrivilegedService : IPrivileged.Stub() {
             Os.write(dev.fd, b.array(), 0, 4)
         } catch (_: Throwable) {
         }
-        dev.alive = false // a thread de leitura fecha o fd
+        dev.alive = false
     }
 
     override fun diagnose(): String {
@@ -523,7 +517,7 @@ class PrivilegedService : IPrivileged.Stub() {
             try {
                 val fd = Os.open(path, OsConstants.O_RDONLY, 0)
                 val err = Evdev.grab(fd)
-                Os.close(fd) // fechar também solta a captura
+                Os.close(fd)
                 sb.appendLine(if (err == null) "abre OK, captura exclusiva OK" else "abre OK, captura FALHOU ($err)")
             } catch (t: Throwable) {
                 sb.appendLine("não abre (${t.message})")
