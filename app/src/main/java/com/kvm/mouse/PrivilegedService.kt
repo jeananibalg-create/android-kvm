@@ -201,7 +201,7 @@ class PrivilegedService : IPrivileged.Stub() {
         var opened = 0
         var grabbed = 0
         buttons = 0
-        for (path in findMouseNodes()) {
+        for (path in mouseNodesCached()) {
             val fd = try {
                 Os.open(path, OsConstants.O_RDONLY, 0)
             } catch (_: Throwable) {
@@ -228,6 +228,26 @@ class PrivilegedService : IPrivileged.Stub() {
         runCatching { sock?.close() }
         sock = null
         buttons = 0
+    }
+
+    private var nodeCache: List<Pair<String, String>> = emptyList()
+    private var nodeCacheAt = 0L
+
+    private fun sysName(path: String): String? = runCatching {
+        File("/sys/class/input/${path.substringAfterLast('/')}/device/name").readText().trim()
+    }.getOrNull()
+
+    private fun mouseNodesCached(): List<String> {
+        val now = SystemClock.elapsedRealtime()
+        val c = nodeCache
+        if (c.isNotEmpty() && now - nodeCacheAt < 300_000L && c.all { sysName(it.first) == it.second }) {
+            return c.map { it.first }
+        }
+        val found = findMouseNodes()
+        val named = found.mapNotNull { path -> sysName(path)?.let { path to it } }
+        nodeCache = if (named.size == found.size) named else emptyList()
+        nodeCacheAt = now
+        return found
     }
 
     private fun findMouseNodes(): List<String> {
@@ -276,7 +296,7 @@ class PrivilegedService : IPrivileged.Stub() {
         var changed = false
         try {
             while (sess.alive) {
-                if (Os.poll(pfd, 100) <= 0) continue
+                if (Os.poll(pfd, 30) <= 0) continue
                 val n = Os.read(fd, buf, 0, buf.size)
                 if (n <= 0) break
                 var off = 0
