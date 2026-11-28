@@ -729,23 +729,37 @@ class KvmService : Service() {
      */
     private fun placeCursor(p: IPrivileged, e: Edge, ratio: Float, sx: Int, sy: Int, mx: Int, my: Int) {
         val horizontal = e == Edge.LEFT || e == Edge.RIGHT
-        val targetX = when (e) {
-            Edge.LEFT -> 2f
-            Edge.RIGHT -> (spanW - 2f).coerceAtLeast(0f)
-            Edge.TOP, Edge.BOTTOM -> (ratio * spanW).coerceIn(0f, spanW)
+        val target = if (horizontal) ratio * screenH else ratio * screenW
+
+        // Como o /dev/uhid foi criado limpo (sem posição anterior), ancora no topo da borda de entrada
+        // e avança em micro-passos lineares (12 px) abaixo do limiar de aceleração da One UI
+        val slamX = if (e == Edge.LEFT) -1 else if (e == Edge.RIGHT) 1 else -1
+        val slamY = if (e == Edge.TOP) -1 else if (e == Edge.BOTTOM) 1 else -1
+        p.mousePlace(slamX, slamY, 0, 0)
+        Thread.sleep(5)
+
+        val linearGain = 1.25f
+        var remaining = (target / linearGain).toInt()
+        val stepSize = 12
+        while (remaining > 0 && active) {
+            val step = minOf(remaining, stepSize)
+            if (horizontal) {
+                p.mouseReport(0, 0, step, 0, 0)
+            } else {
+                p.mouseReport(0, step, 0, 0, 0)
+            }
+            remaining -= step
+            Thread.sleep(1)
         }
-        val targetY = when (e) {
-            Edge.TOP -> 2f
-            Edge.BOTTOM -> (spanH - 2f).coerceAtLeast(0f)
-            Edge.LEFT, Edge.RIGHT -> (ratio * spanH).coerceIn(0f, spanH)
+
+        if (horizontal) {
+            px = if (e == Edge.LEFT) 0f else spanW
+            py = target.coerceIn(0f, spanH)
+        } else {
+            px = target.coerceIn(0f, spanW)
+            py = if (e == Edge.TOP) 0f else spanH
         }
-        val absX = if (spanW > 0f) ((targetX / spanW) * 32767f).toInt() else 0
-        val absY = if (spanH > 0f) ((targetY / spanH) * 32767f).toInt() else 0
-        p.mouseAbs(absX, absY)
-        px = targetX
-        py = targetY
-        val targetCoord = if (horizontal) targetY.toInt() else targetX.toInt()
-        KvmState.log("seta posicionada (Absoluto ${screenW}x${screenH}): alvo $targetCoord (abs=$absX,$absY)")
+        KvmState.log("seta posicionada (${screenW}x${screenH}): alvo ${target.toInt()}")
     }
 
     private fun onReport(b: ByteBuffer) {
@@ -793,7 +807,7 @@ class KvmService : Service() {
         if (m != null) Net.ret(m, retRatio)
     }
 
-    /** Esquece completamente a posição anterior ao devolver a seta ao Mestre. */
+    /** Destrói o mouse virtual (a seta some 100% da tela escrava) e pré-aquece o próximo invisível. */
     private fun deactivate() {
         if (!active) return
         active = false
@@ -803,10 +817,19 @@ class KvmService : Service() {
         py = 0f
         push = 0f
         parkedAxis = -1f
+        val p = priv
         try {
-            priv?.mouseReport(0, 0, 0, 0, 0)
+            p?.mouseReport(0, 0, 0, 0, 0)
+            p?.mouseDestroy()
         } catch (_: Throwable) {
         }
         KvmState.setStatus("Seta devolvida ao Mestre")
+        // Pré-aquece o próximo dispositivo UHID sem enviar eventos (seta permanece 100% invisível até a próxima entrada)
+        if (!isMaster && p != null) {
+            bg.launch {
+                delay(80)
+                if (!active) runCatching { p.mouseCreate() }
+            }
+        }
     }
 }
