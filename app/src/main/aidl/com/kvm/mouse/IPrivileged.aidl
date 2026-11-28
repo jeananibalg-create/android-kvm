@@ -14,6 +14,7 @@ interface IPrivileged {
     boolean mouseCreate() = 5;
     oneway void mouseReport(int buttons, int dx, int dy, int wheel, int pan) = 6;
     oneway void mousePlace(int slamX, int slamY, int moveX, int moveY) = 7;
+    oneway void mouseAbs(int absX, int absY) = 10;
     void mouseDestroy() = 8;
 
     // Relatório de diagnóstico (uhid, mouses, captura, injeção).

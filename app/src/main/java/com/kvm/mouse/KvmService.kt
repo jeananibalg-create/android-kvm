@@ -92,6 +92,8 @@ class KvmService : Service() {
     @Volatile private var remoteActive = false
     @Volatile private var grabbed = false
     @Volatile private var pendingSession = 0
+    @Volatile private var lastExitRatio = -1f
+    @Volatile private var lastExitEdge: Edge? = null
     @Volatile private var lastPing = 0L
 
     // ---- Escravo ----
@@ -480,6 +482,8 @@ class KvmService : Service() {
             return
         }
         KvmState.armed = false
+        lastExitRatio = ratio
+        lastExitEdge = edge
         remotePeer = peer
         remoteActive = false
         pendingSession = SystemClock.elapsedRealtime().toInt() or 1
@@ -725,37 +729,23 @@ class KvmService : Service() {
      */
     private fun placeCursor(p: IPrivileged, e: Edge, ratio: Float, sx: Int, sy: Int, mx: Int, my: Int) {
         val horizontal = e == Edge.LEFT || e == Edge.RIGHT
-        val target = if (horizontal) ratio * screenH else ratio * screenW
-
-        // Modelo One UI DeX: ancora na origem da borda (topo = 0) e avança em passos lineares
-        // abaixo do limiar de aceleração do Android (~1.55x de ganho constante em passos de 20 hid)
-        val slamX = if (e == Edge.LEFT) -1 else if (e == Edge.RIGHT) 1 else -1
-        val slamY = if (e == Edge.TOP) -1 else if (e == Edge.BOTTOM) 1 else -1
-        p.mousePlace(slamX, slamY, 0, 0)
-        Thread.sleep(8)
-
-        val linearGain = 1.55f
-        var remaining = (target / linearGain).toInt()
-        val stepSize = 20
-        while (remaining > 0 && active) {
-            val step = minOf(remaining, stepSize)
-            if (horizontal) {
-                p.mouseReport(0, 0, step, 0, 0)
-            } else {
-                p.mouseReport(0, step, 0, 0, 0)
-            }
-            remaining -= step
-            Thread.sleep(1)
+        val targetX = when (e) {
+            Edge.LEFT -> 2f
+            Edge.RIGHT -> (spanW - 2f).coerceAtLeast(0f)
+            Edge.TOP, Edge.BOTTOM -> (ratio * spanW).coerceIn(0f, spanW)
         }
-
-        if (horizontal) {
-            px = if (e == Edge.LEFT) 0f else spanW
-            py = target.coerceIn(0f, spanH)
-        } else {
-            px = target.coerceIn(0f, spanW)
-            py = if (e == Edge.TOP) 0f else spanH
+        val targetY = when (e) {
+            Edge.TOP -> 2f
+            Edge.BOTTOM -> (spanH - 2f).coerceAtLeast(0f)
+            Edge.LEFT, Edge.RIGHT -> (ratio * spanH).coerceIn(0f, spanH)
         }
-        KvmState.log("seta posicionada (DeX ${screenW}x${screenH}): alvo ${target.toInt()}")
+        val absX = if (spanW > 0f) ((targetX / spanW) * 32767f).toInt() else 0
+        val absY = if (spanH > 0f) ((targetY / spanH) * 32767f).toInt() else 0
+        p.mouseAbs(absX, absY)
+        px = targetX
+        py = targetY
+        val targetCoord = if (horizontal) targetY.toInt() else targetX.toInt()
+        KvmState.log("seta posicionada (Absoluto ${screenW}x${screenH}): alvo $targetCoord (abs=$absX,$absY)")
     }
 
     private fun onReport(b: ByteBuffer) {

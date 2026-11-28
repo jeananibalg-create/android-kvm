@@ -42,15 +42,22 @@ private const val UHID_INPUT2 = 12
 private const val UHID_CREATE_SIZE = 4376 // 4 (tipo) + 4372 (struct uhid_create2_req)
 private const val UHID_NAME = "Samsung Bluetooth Mouse KVM"
 
-// Mouse HID: 5 botões, X/Y 16 bits relativos, roda vertical e horizontal (AC Pan). Relatório de 7 bytes.
+// Mouse HID híbrido: Report ID 1 = Relativo (8 bytes), Report ID 2 = Absoluto 0..32767 (5 bytes)
 private val HID_DESC: ByteArray = intArrayOf(
-    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
+    // Report ID 1: Mouse relativo padrão (5 botões, dx/dy 16-bit, wheel, pan)
+    0x85, 0x01, 0x09, 0x01, 0xA1, 0x00,
     0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02,
     0x95, 0x01, 0x75, 0x03, 0x81, 0x03,
     0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06,
     0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
     0x05, 0x0C, 0x0A, 0x38, 0x02, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
-    0xC0, 0xC0
+    0xC0,
+    // Report ID 2: Posicionamento absoluto direto (X/Y 0..32767)
+    0x85, 0x02, 0x09, 0x01, 0xA1, 0x00,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
+    0xC0,
+    0xC0
 ).map { it.toByte() }.toByteArray()
 
 private val NAME_RE = Regex("N: Name=\"(.*)\"")
@@ -434,16 +441,32 @@ class PrivilegedService : IPrivileged.Stub() {
     }
 
     private fun writeReport(dev: UhidDev, buttons: Int, dx: Int, dy: Int, wheel: Int, pan: Int) {
-        val b = ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
+        val b = ByteBuffer.allocate(14).order(ByteOrder.LITTLE_ENDIAN)
         b.putInt(UHID_INPUT2)
-        b.putShort(7)
+        b.putShort(8)
+        b.put(1.toByte()) // Report ID 1 (Relativo)
         b.put(buttons.toByte())
         b.putShort(dx.toShort())
         b.putShort(dy.toShort())
         b.put(wheel.toByte())
         b.put(pan.toByte())
         try {
-            Os.write(dev.fd, b.array(), 0, 13)
+            Os.write(dev.fd, b.array(), 0, 14)
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun mouseAbs(absX: Int, absY: Int) {
+        val dev = uhid ?: return
+        waitReady(dev)
+        val b = ByteBuffer.allocate(11).order(ByteOrder.LITTLE_ENDIAN)
+        b.putInt(UHID_INPUT2)
+        b.putShort(5)
+        b.put(2.toByte()) // Report ID 2 (Absoluto 0..32767)
+        b.putShort(absX.coerceIn(0, 32767).toShort())
+        b.putShort(absY.coerceIn(0, 32767).toShort())
+        try {
+            Os.write(dev.fd, b.array(), 0, 11)
         } catch (_: Throwable) {
         }
     }
