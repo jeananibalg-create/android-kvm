@@ -78,7 +78,7 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(40), dp(20), dp(24))
         }
 
-        root.put(text("Android KVM 5.0", 24f), 0)
+        root.put(text("Android KVM 5.4", 24f), 0)
         ipText = text("", 14f, Color.rgb(102, 187, 106))
         root.put(ipText, 4)
         statusText = text("", 13f, Color.LTGRAY)
@@ -106,8 +106,8 @@ class MainActivity : Activity() {
 
         slaveHint = text(
             "Botão esquerdo, direito (menu/voltar), meio e roda funcionam nativamente: " +
-                "o escravo enxerga um mouse Bluetooth real. No DeX ative \"Fluxo do ponteiro para a tela do telefone\". " +
-                "Permita \"sobrepor apps\" também no escravo para a seta entrar na mesma altura da saída.",
+                "o escravo enxerga um mouse Bluetooth real e a seta some completamente ao retornar ao Mestre. " +
+                "Permita \"sobrepor apps\" também no escravo para a seta entrar na altura exata da saída.",
             12f, Color.GRAY
         )
         root.put(slaveHint, 16)

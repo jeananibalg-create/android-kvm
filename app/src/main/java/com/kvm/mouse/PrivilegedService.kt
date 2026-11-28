@@ -19,7 +19,6 @@ import java.nio.ByteOrder
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 
-// ---- constantes do kernel (linux/input-event-codes.h e linux/uhid.h) ----
 private const val EV_SYN = 0
 private const val EV_KEY = 1
 private const val EV_REL = 2
@@ -39,11 +38,9 @@ private const val UHID_OPEN = 4
 private const val UHID_CLOSE = 5
 private const val UHID_CREATE2 = 11
 private const val UHID_INPUT2 = 12
-private const val UHID_CREATE_SIZE = 4376 // 4 (tipo) + 4372 (struct uhid_create2_req)
+private const val UHID_CREATE_SIZE = 4376
 private const val UHID_NAME = "Samsung Bluetooth Mouse KVM"
 
-// Mouse HID padrão (5 botões, dx/dy 16-bit relativos, roda vertical e pan). Relatório de 7 bytes.
-// Enquanto nenhum UHID_INPUT2 é enviado, o Android mantém a seta 100% invisível na tela.
 private val HID_DESC: ByteArray = intArrayOf(
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
     0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02,
@@ -58,6 +55,7 @@ private val NAME_RE = Regex("N: Name=\"(.*)\"")
 private val HANDLERS_RE = Regex("H: Handlers=(.*)")
 private val EVENT_RE = Regex("event(\\d+)")
 private val REL_RE = Regex("B: REL=([0-9a-fA-F ]+)")
+private val KEY_RE = Regex("B: KEY=([0-9a-fA-F ]+)")
 
 private class InputNode(val path: String, val name: String, val rel: Set<Int>, val key: Set<Int>)
 
@@ -75,7 +73,6 @@ private fun exec(vararg cmd: String): String {
     return text
 }
 
-/** Lista os dispositivos de entrada com `getevent -p` (funciona no uid shell; /proc/bus/input/devices é bloqueado no Android 16+). */
 private fun listInputNodes(): List<InputNode> {
     val out = ArrayList<InputNode>()
     val text = exec("/system/bin/getevent", "-p")
@@ -104,9 +101,7 @@ private fun listInputNodes(): List<InputNode> {
     }
     return out
 }
-private val KEY_RE = Regex("B: KEY=([0-9a-fA-F ]+)")
 
-/** Testa um bit na máscara impressa em /proc/bus/input/devices (palavras em hex, da mais alta para a mais baixa). */
 private fun bitSet(mask: String?, bit: Int, wordBits: Int): Boolean {
     val words = mask?.trim()?.split(Regex("\\s+")) ?: return false
     val idx = words.size - 1 - bit / wordBits
@@ -122,14 +117,12 @@ private fun ByteBuffer.putFixed(s: String, len: Int) {
     position(start + len)
 }
 
-/** EVIOCGRAB: entrega o dispositivo só a quem o abriu; o Android (InputReader) deixa de receber eventos dele. */
 private object Evdev {
     private const val EVIOCGRAB = 0x40044590
     private val os: Any? = runCatching {
         Class.forName("libcore.io.Libcore").getField("os").get(null)
     }.getOrNull()
 
-    /** null = capturou; senão, o motivo da falha. */
     fun grab(fd: FileDescriptor): String? {
         val o = os ?: return "Libcore.os inacessível"
         return try {
@@ -157,27 +150,18 @@ private fun resolveInjector(): (InputEvent) -> Unit {
     throw IllegalStateException("InputManager indisponível", last)
 }
 
-/** Roda no processo do Shizuku (uid shell). Não tem acesso a Context. */
 class PrivilegedService : IPrivileged.Stub() {
 
     private val inject: (InputEvent) -> Unit by lazy { resolveInjector() }
 
-    private fun key(code: Int) {
+    override fun wakeScreen() {
         try {
             val now = SystemClock.uptimeMillis()
             for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-                inject(KeyEvent(now, now, action, code, 0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
+                inject(KeyEvent(now, now, action, KeyEvent.KEYCODE_WAKEUP, 0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
             }
         } catch (_: Throwable) {
         }
-    }
-
-    override fun wakeScreen() {
-        key(KeyEvent.KEYCODE_WAKEUP)
-    }
-
-    override fun sleepScreen() {
-        key(KeyEvent.KEYCODE_SLEEP)
     }
 
     // =====================================================================
@@ -246,7 +230,6 @@ class PrivilegedService : IPrivileged.Stub() {
         buttons = 0
     }
 
-    /** Mouses = dispositivos com REL_X e REL_Y (de preferência com BTN_LEFT). */
     private fun findMouseNodes(): List<String> {
         val nodes = runCatching { listInputNodes() }.getOrDefault(emptyList())
             .filter { it.name != UHID_NAME && !it.name.contains("Multi Control") && 0 in it.rel && 1 in it.rel }
@@ -266,7 +249,7 @@ class PrivilegedService : IPrivileged.Stub() {
         val word = if (Process.is64Bit()) 64 else 32
         for (block in text.split("\n\n")) {
             val name = NAME_RE.find(block)?.groupValues?.get(1) ?: ""
-            if (name == UHID_NAME) continue
+            if (name == UHID_NAME || name.contains("Multi Control")) continue
             val handlers = HANDLERS_RE.find(block)?.groupValues?.get(1) ?: continue
             val event = EVENT_RE.find(handlers)?.groupValues?.get(1) ?: continue
             val rel = REL_RE.find(block)?.groupValues?.get(1)
@@ -279,7 +262,7 @@ class PrivilegedService : IPrivileged.Stub() {
     }
 
     private fun readLoop(fd: FileDescriptor, sess: Session, s: DatagramSocket, addr: InetAddress, port: Int) {
-        val evSize = if (Process.is64Bit()) 24 else 16 // struct input_event
+        val evSize = if (Process.is64Bit()) 24 else 16
         val buf = ByteArray(evSize * 64)
         val bb = ByteBuffer.wrap(buf).order(ByteOrder.nativeOrder())
         val pfd = arrayOf(StructPollfd().also {
@@ -326,7 +309,6 @@ class PrivilegedService : IPrivileged.Stub() {
                         }
                         EV_SYN -> if (code == SYN_REPORT && (changed || dx != 0 || dy != 0 || wheel != 0 || pan != 0)) {
                             sendReport(s, addr, port, dx, dy, wheel, pan)
-                            // mudança de botão: repete só o estado (protege o "soltar" contra perda de pacote)
                             if (changed) sendReport(s, addr, port, 0, 0, 0, 0)
                             dx = 0
                             dy = 0
@@ -339,7 +321,7 @@ class PrivilegedService : IPrivileged.Stub() {
             }
         } catch (_: Throwable) {
         } finally {
-            runCatching { Os.close(fd) } // fechar libera a captura exclusiva
+            runCatching { Os.close(fd) }
         }
     }
 
@@ -393,8 +375,8 @@ class PrivilegedService : IPrivileged.Stub() {
         b.putFixed("kvm/uhid", 64)
         b.putFixed("kvm-uhid-0", 64)
         b.putShort(HID_DESC.size.toShort())
-        b.putShort(0x05) // BUS_BLUETOOTH
-        b.putInt(0x04E8) // Samsung
+        b.putShort(0x05)
+        b.putInt(0x04E8)
         b.putInt(0x7021)
         b.putInt(0x0100)
         b.putInt(0)
@@ -402,7 +384,6 @@ class PrivilegedService : IPrivileged.Stub() {
         return b.array()
     }
 
-    /** Lê os eventos do kernel. UHID_OPEN = o Android abriu o dispositivo (pronto para receber). */
     private fun drain(dev: UhidDev) {
         val buf = ByteArray(4400)
         val pfd = arrayOf(StructPollfd().also {
@@ -449,10 +430,6 @@ class PrivilegedService : IPrivileged.Stub() {
         }
     }
 
-    override fun mouseAbs(absX: Int, absY: Int) {
-        // Mantido na interface AIDL por compatibilidade
-    }
-
     override fun mouseReport(buttons: Int, dx: Int, dy: Int, wheel: Int, pan: Int) {
         val dev = uhid ?: return
         waitReady(dev)
@@ -471,7 +448,6 @@ class PrivilegedService : IPrivileged.Stub() {
         } while (rx != 0 || ry != 0)
     }
 
-    /** Encosta o cursor na borda de entrada (slam) e depois desloca pela outra borda em passos curtos. */
     override fun mousePlace(slamX: Int, slamY: Int, moveX: Int, moveY: Int) {
         val dev = uhid ?: return
         waitReady(dev)
@@ -504,22 +480,6 @@ class PrivilegedService : IPrivileged.Stub() {
         } catch (_: Throwable) {
         }
         dev.alive = false
-    }
-
-    override fun getPointerSpeed(): Int {
-        return try {
-            exec("/system/bin/settings", "get", "system", "pointer_speed").trim().toIntOrNull() ?: 0
-        } catch (_: Throwable) {
-            0
-        }
-    }
-
-    override fun setPointerSpeed(speed: Int) {
-        try {
-            val clamped = speed.coerceIn(-7, 7)
-            exec("/system/bin/settings", "put", "system", "pointer_speed", clamped.toString())
-        } catch (_: Throwable) {
-        }
     }
 
     override fun getPointerSpeed(): Int {
