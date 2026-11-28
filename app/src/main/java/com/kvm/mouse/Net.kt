@@ -64,14 +64,14 @@ object Net {
     fun enter(host: InetAddress, edge: Edge, ratio: Float, session: Int) =
         post(host, frame(Proto.ENTER, 9) { put(edge.ordinal.toByte()); putFloat(ratio); putInt(session) }, 3)
 
-    fun ack(host: InetAddress, session: Int) = post(host, frame(Proto.ACK, 4) { putInt(session) }, 2)
+    fun ack(host: InetAddress, session: Int, w: Int = 0, h: Int = 0) = post(host, frame(Proto.ACK, 12) { putInt(session); putInt(w); putInt(h) }, 2)
     fun leave(host: InetAddress) = post(host, frame(Proto.LEAVE, 0) {}, 2)
     fun ret(host: InetAddress) = post(host, frame(Proto.RETURN, 0) {}, 3)
     fun ping(host: InetAddress) = post(host, frame(Proto.PING, 0) {})
 
-    fun hello(model: String) {
+    fun hello(model: String, w: Int = 0, h: Int = 0) {
         val name = model.toByteArray(Charsets.UTF_8)
-        post(broadcastAddr, frame(Proto.HELLO, name.size) { put(name) })
+        post(broadcastAddr, frame(Proto.HELLO, 8 + name.size) { putInt(w); putInt(h); put(name) })
     }
 
     fun localIp(): String = runCatching {

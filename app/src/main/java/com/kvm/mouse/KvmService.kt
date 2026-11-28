@@ -97,6 +97,9 @@ class KvmService : Service() {
     // ---- Escravo ----
     @Volatile private var active = false
     @Volatile private var placing = false
+    @Volatile private var calibratedGain = 1.8f
+    @Volatile private var hasCalibrated = false
+    @Volatile private var parkedAxis = -1f
     private var entry: Edge? = null
     private var masterAddr: InetAddress? = null
     private var lastSession = 0
@@ -212,7 +215,7 @@ class KvmService : Service() {
         } else {
             bg.launch {
                 while (isActive) {
-                    Net.hello(Build.MODEL)
+                    Net.hello(Build.MODEL, spanW.toInt(), spanH.toInt())
                     val m = masterAddr
                     if (active && m != null) Net.ping(m)
                     delay(2000)
@@ -364,13 +367,21 @@ class KvmService : Service() {
             Proto.REPORT -> if (!isMaster && active) onReport(b)
             Proto.ENTER -> if (!isMaster) onEnter(from, Edge.entries[b.get().toInt()], b.getFloat(), b.getInt())
             Proto.LEAVE -> if (!isMaster) deactivate()
-            Proto.ACK -> if (isMaster) onAck(b.getInt())
+            Proto.ACK -> if (isMaster) {
+                val sess = b.getInt()
+                val sw = if (b.remaining() >= 8) b.getInt() else 0
+                val sh = if (b.remaining() >= 4) b.getInt() else 0
+                onAck(sess, sw, sh)
+            }
             Proto.RETURN -> if (isMaster) finishRemote()
             Proto.PING -> if (isMaster) lastPing = SystemClock.elapsedRealtime()
             Proto.HELLO -> if (isMaster) {
+                val sw = if (b.remaining() >= 8) b.getInt() else 0
+                val sh = if (b.remaining() >= 8) b.getInt() else 0
                 val name = String(b.array(), b.position(), b.remaining(), Charsets.UTF_8)
                 val key = from.hostAddress ?: return
-                val peer = PeerDevice("$name ($key)", from)
+                val label = if (sw > 0 && sh > 0) "$name ($key · ${sw}x${sh})" else "$name ($key)"
+                val peer = PeerDevice(label, from, sw, sh)
                 KvmState.peers.update { if (it[key] == peer) it else it + (key to peer) }
             }
         }
@@ -465,7 +476,13 @@ class KvmService : Service() {
         }
     }
 
-    private fun onAck(session: Int) {
+    private fun onAck(session: Int, slaveW: Int = 0, slaveH: Int = 0) {
+        if (slaveW > 0 && slaveH > 0) {
+            val p0 = remotePeer
+            if (p0 != null && (p0.width != slaveW || p0.height != slaveH)) {
+                remotePeer = p0.copy(width = slaveW, height = slaveH)
+            }
+        }
         val p = remotePeer ?: return
         if (remoteActive || session != pendingSession) return
         remoteActive = true
@@ -519,7 +536,7 @@ class KvmService : Service() {
 
     private fun onEnter(from: InetAddress, masterEdge: Edge, ratio: Float, session: Int) {
         if (session == lastSession) {
-            Net.ack(from, session)
+            Net.ack(from, session, spanW.toInt(), spanH.toInt())
             return
         }
         val p = priv
@@ -562,7 +579,7 @@ class KvmService : Service() {
         reportsInSession = 0
         placing = true
         active = true
-        Net.ack(from, session)
+        Net.ack(from, session, spanW.toInt(), spanH.toInt())
         KvmState.setStatus("Seta do Mestre ativa")
         bg.launch {
             try {
@@ -677,14 +694,34 @@ class KvmService : Service() {
      * Sem a permissão "sobrepor apps" no escravo, cai no método aproximado.
      */
     private fun placeCursor(p: IPrivileged, e: Edge, ratio: Float, sx: Int, sy: Int, mx: Int, my: Int) {
+        val horizontal = e == Edge.LEFT || e == Edge.RIGHT
+        val target = if (horizontal) ratio * screenH else ratio * screenW
+
+        // Salto direto sem slam se já temos calibração e posição estacionada
+        if (hasCalibrated && parkedAxis >= 0f) {
+            val delta = ((target - parkedAxis) / calibratedGain).toInt().coerceIn(-1200, 1200)
+            val edgePull = if (e == Edge.LEFT) -12 else if (e == Edge.RIGHT) 12 else 0
+            val edgePullY = if (e == Edge.TOP) -12 else if (e == Edge.BOTTOM) 12 else 0
+            if (horizontal) {
+                p.mouseReport(0, edgePull, delta, 0, 0)
+                py = target.coerceIn(0f, spanH)
+                px = if (e == Edge.LEFT) 0f else spanW
+            } else {
+                p.mouseReport(0, delta, edgePullY, 0, 0)
+                px = target.coerceIn(0f, spanW)
+                py = if (e == Edge.TOP) 0f else spanH
+            }
+            parkedAxis = target
+            KvmState.log("seta posicionada (direto): alvo ${target.toInt()}")
+            return
+        }
+
         if (!showProbe()) {
             KvmState.log("escravo sem permissão de sobrepor apps: altura aproximada")
             p.mousePlace(sx, sy, mx, my)
             return
         }
         try {
-            val horizontal = e == Edge.LEFT || e == Edge.RIGHT // entrada pela esquerda/direita: ajusta o Y
-            // Tira o cursor da zona morta da borda/barra de status para a sonda ler imediatamente
             val inwardX = if (e == Edge.LEFT) 40 else if (e == Edge.RIGHT) -40 else 0
             val inwardY = if (e == Edge.TOP) 40 else if (e == Edge.BOTTOM) -40 else 0
             p.mouseReport(0, inwardX, inwardY, 0, 0)
@@ -695,29 +732,39 @@ class KvmService : Service() {
                 p.mousePlace(sx, sy, mx, my)
                 return
             }
-            // encosta na borda de entrada (só o eixo da entrada)
-            val slamX = if (e == Edge.LEFT) -1 else if (e == Edge.RIGHT) 1 else 0
-            val slamY = if (e == Edge.TOP) -1 else if (e == Edge.BOTTOM) 1 else 0
-            p.mousePlace(slamX, slamY, 0, 0)
-            waitSettled(600)
-
-            val target = if (horizontal) ratio * screenH else ratio * screenW
-            var gain = 1f
-            for (i in 0 until 10) {
+            var gain = calibratedGain
+            for (i in 0 until 5) {
                 val cur = if (horizontal) probeY else probeX
                 val err = target - cur
-                if (abs(err) <= 4f) break
+                if (abs(err) <= 5f) break
                 val send = (err / gain).toInt().coerceIn(-700, 700)
                 if (send == 0) break
                 val seq = probeSeq
                 if (horizontal) p.mouseReport(0, 0, send, 0, 0) else p.mouseReport(0, send, 0, 0, 0)
-                waitHover(seq, 150)
-                Thread.sleep(30)
+                waitHover(seq, 120)
+                Thread.sleep(20)
                 val moved = (if (horizontal) probeY else probeX) - cur
-                if (abs(moved) > 2f) gain = (moved / send).coerceIn(0.2f, 10f)
+                if (abs(moved) > 4f) {
+                    gain = (moved / send).coerceIn(0.4f, 6f)
+                    calibratedGain = gain
+                    hasCalibrated = true
+                }
             }
             val now = if (horizontal) probeY else probeX
-            if (horizontal) py = now.coerceIn(0f, spanH) else px = now.coerceIn(0f, spanW)
+            if (horizontal) {
+                py = now.coerceIn(0f, spanH)
+                px = if (e == Edge.LEFT) 0f else spanW
+                parkedAxis = py
+            } else {
+                px = now.coerceIn(0f, spanW)
+                py = if (e == Edge.TOP) 0f else spanH
+                parkedAxis = px
+            }
+            // Encosta suavemente na borda de entrada sem alterar a altura
+            if (e == Edge.LEFT) p.mouseReport(0, -60, 0, 0, 0)
+            else if (e == Edge.RIGHT) p.mouseReport(0, 60, 0, 0, 0)
+            else if (e == Edge.TOP) p.mouseReport(0, 0, -60, 0, 0)
+            else if (e == Edge.BOTTOM) p.mouseReport(0, 0, 60, 0, 0)
             KvmState.log("seta posicionada: alvo ${target.toInt()}, atual ${now.toInt()}")
         } finally {
             hideProbe()
@@ -762,14 +809,17 @@ class KvmService : Service() {
         if (m != null) Net.ret(m)
     }
 
-    /** Solta botões e recolhe o cursor para o canto sem destruir o /dev/uhid (evita 1,5s de atraso). */
+    /** Solta botões e guarda a altura exata da saída sem dar salto brusco na tela. */
     private fun deactivate() {
         if (!active) return
         active = false
         placing = false
+        val e = entry
+        if (e != null) {
+            parkedAxis = if (e == Edge.LEFT || e == Edge.RIGHT) py else px
+        }
         try {
             priv?.mouseReport(0, 0, 0, 0, 0)
-            priv?.mousePlace(1, 0, 0, 0)
         } catch (_: Throwable) {
         }
         KvmState.setStatus("Seta devolvida ao Mestre")

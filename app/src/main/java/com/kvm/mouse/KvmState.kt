@@ -7,7 +7,7 @@ enum class Edge(val label: String) {
   LEFT("Esquerda"), RIGHT("Direita"), TOP("Em cima"), BOTTOM("Embaixo");
   val opposite get() = when(this){ LEFT -> RIGHT; RIGHT -> LEFT; TOP -> BOTTOM; BOTTOM -> TOP }
 }
-data class PeerDevice(val name: String, val host: InetAddress)
+data class PeerDevice(val name: String, val host: InetAddress, val width: Int = 0, val height: Int = 0)
 object KvmState {
   const val PORT = 45678
   val isMaster = MutableStateFlow(true)
