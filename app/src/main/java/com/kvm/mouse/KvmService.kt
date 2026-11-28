@@ -122,6 +122,7 @@ class KvmService : Service() {
     @Volatile private var returning = false
     @Volatile private var stripMode = false
     @Volatile private var slaveStrip: View? = null
+    @Volatile private var slaveCover: View? = null
     private val pendLock = Any()
     private var pendDx = 0
     private var pendDy = 0
@@ -502,7 +503,7 @@ class KvmService : Service() {
             if (alongY) p.mouseReport(0, 0, send, 0, 0) else p.mouseReport(0, send, 0, 0, 0)
             if (!fbWait(seq, 150)) {
                 noFeedback++
-                if (noFeedback >= 2) break
+                if (noFeedback >= 4) break
                 continue
             }
             Thread.sleep(6)
@@ -687,7 +688,7 @@ class KvmService : Service() {
             runCatching { pr.wakeScreen() }
             val t = SystemClock.uptimeMillis()
             while (!pm.isInteractive && SystemClock.uptimeMillis() - t < 800L) Thread.sleep(20)
-            Thread.sleep(150)
+            Thread.sleep(400)
         }
         val created = runCatching { pr.mouseCreate() }.getOrDefault(false)
         if (!created) {
@@ -721,6 +722,10 @@ class KvmService : Service() {
             Net.ret(from)
             return
         }
+        val e = masterEdge.opposite
+        // Cortina (esconde a seta) e faixa de borda já prontas ANTES de o mouse virtual existir
+        fbReset()
+        val hasStrip = showSlaveStrip(e)
         // Garante dispositivo UHID limpo (sem posição residual de sessões antigas)
         runCatching { p.mouseDestroy() }
         val created = try {
@@ -729,6 +734,7 @@ class KvmService : Service() {
             false
         }
         if (!created) {
+            hideSlaveStrip()
             KvmState.setStatus("Escravo: /dev/uhid indisponível")
             Net.ret(from)
             return
@@ -753,7 +759,6 @@ class KvmService : Service() {
         lastSession = session
         masterAddr = from
         KvmState.log("mouse virtual criado; entrando pela borda ${masterEdge.opposite.label} (razão ${"%.2f".format(ratio)})")
-        val e = masterEdge.opposite
         entry = e
         push = 0f
         reportsInSession = 0
@@ -777,7 +782,7 @@ class KvmService : Service() {
         }
         bg.launch {
             try {
-                placeSlave(p, e, ratio, sx, sy, mx, my)
+                placeSlave(p, e, ratio, sx, sy, mx, my, hasStrip)
             } catch (t: Throwable) {
                 KvmState.log("erro ao posicionar a seta: ${t.message}")
             } finally {
@@ -796,12 +801,10 @@ class KvmService : Service() {
         }
     }
 
-    private fun placeSlave(p: IPrivileged, e: Edge, ratio: Float, sx: Int, sy: Int, mx: Int, my: Int) {
+    private fun placeSlave(p: IPrivileged, e: Edge, ratio: Float, sx: Int, sy: Int, mx: Int, my: Int, hasStrip: Boolean) {
         val horizontalEdge = e == Edge.LEFT || e == Edge.RIGHT
         val max = if (horizontalEdge) screenH else screenW
         val target = ratio * max
-        fbReset()
-        val hasStrip = showSlaveStrip(e)
         if (hasStrip) {
             placeAlongEdge(p, e, target, "escravo")
         } else {
@@ -815,6 +818,18 @@ class KvmService : Service() {
             px = if (e == Edge.LEFT) 0f else if (e == Edge.RIGHT) spanW else target.coerceIn(0f, spanW)
             py = if (e == Edge.TOP) 0f else if (e == Edge.BOTTOM) spanH else target.coerceIn(0f, spanH)
         }
+        revealSlaveCursor()
+    }
+
+    /** Posição final alcançada: tira a cortina e deixa a seta aparecer já no lugar certo. */
+    private fun revealSlaveCursor() {
+        val c = slaveCover
+        slaveCover = null
+        val st = slaveStrip
+        mainHandler.post {
+            if (c != null) runCatching { wm.removeViewImmediate(c) }
+            runCatching { st?.pointerIcon = null }
+        }
     }
 
     private fun showSlaveStrip(e: Edge): Boolean {
@@ -824,7 +839,26 @@ class KvmService : Service() {
         var ok = false
         mainHandler.post {
             try {
+                val hiddenIcon = PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL)
+                val cover = View(this)
+                cover.pointerIcon = hiddenIcon
+                val clp = WindowManager.LayoutParams(
+                    screenW,
+                    screenH,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    fitInsetsTypes = 0
+                }
+                wm.addView(cover, clp)
+                slaveCover = cover
                 val v = View(this)
+                v.pointerIcon = hiddenIcon
                 v.setOnHoverListener { _, ev ->
                     when (ev.actionMasked) {
                         MotionEvent.ACTION_HOVER_EXIT -> fbLeave()
@@ -845,9 +879,15 @@ class KvmService : Service() {
     }
 
     private fun hideSlaveStrip() {
-        val v = slaveStrip ?: return
+        val v = slaveStrip
+        val c = slaveCover
         slaveStrip = null
-        mainHandler.post { runCatching { wm.removeViewImmediate(v) } }
+        slaveCover = null
+        if (v == null && c == null) return
+        mainHandler.post {
+            if (c != null) runCatching { wm.removeViewImmediate(c) }
+            if (v != null) runCatching { wm.removeViewImmediate(v) }
+        }
     }
 
     private fun onReport(b: ByteBuffer) {
