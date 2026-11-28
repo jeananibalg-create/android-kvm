@@ -66,7 +66,7 @@ object Net {
 
     fun ack(host: InetAddress, session: Int, w: Int = 0, h: Int = 0) = post(host, frame(Proto.ACK, 12) { putInt(session); putInt(w); putInt(h) }, 2)
     fun leave(host: InetAddress) = post(host, frame(Proto.LEAVE, 0) {}, 2)
-    fun ret(host: InetAddress) = post(host, frame(Proto.RETURN, 0) {}, 3)
+    fun ret(host: InetAddress, ratio: Float = -1f) = post(host, frame(Proto.RETURN, 4) { putFloat(ratio) }, 3)
     fun ping(host: InetAddress) = post(host, frame(Proto.PING, 0) {})
 
     fun hello(model: String, w: Int = 0, h: Int = 0) {

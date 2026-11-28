@@ -170,8 +170,8 @@ class KvmService : Service() {
         instance = this
         wm = getSystemService(WindowManager::class.java)
         KvmState.armed = true
-        KvmState.log("serviço iniciado como ${if (isMaster) "MESTRE" else "ESCRAVO"} · IP ${Net.localIp()}")
         measure()
+        KvmState.log("serviço iniciado como ${if (isMaster) "MESTRE" else "ESCRAVO"} · IP ${Net.localIp()} · tela ${screenW}x${screenH} (span ${spanW.toInt()}x${spanH.toInt()})")
         startInForeground()
         acquireLocks()
 
@@ -373,7 +373,10 @@ class KvmService : Service() {
                 val sh = if (b.remaining() >= 4) b.getInt() else 0
                 onAck(sess, sw, sh)
             }
-            Proto.RETURN -> if (isMaster) finishRemote()
+            Proto.RETURN -> if (isMaster) {
+                val retRatio = if (b.remaining() >= 4) b.getFloat() else -1f
+                finishRemote(retRatio)
+            }
             Proto.PING -> if (isMaster) lastPing = SystemClock.elapsedRealtime()
             Proto.HELLO -> if (isMaster) {
                 val sw = if (b.remaining() >= 8) b.getInt() else 0
@@ -382,7 +385,14 @@ class KvmService : Service() {
                 val key = from.hostAddress ?: return
                 val label = if (sw > 0 && sh > 0) "$name ($key · ${sw}x${sh})" else "$name ($key)"
                 val peer = PeerDevice(label, from, sw, sh)
-                KvmState.peers.update { if (it[key] == peer) it else it + (key to peer) }
+                KvmState.peers.update { prev ->
+                    if (prev[key] != peer) {
+                        if (sw > 0 && sh > 0) {
+                            KvmState.log("escravo detectado: $name · tela ${sw}x${sh} (mestre ${screenW}x${screenH})")
+                        }
+                        prev + (key to peer)
+                    } else prev
+                }
             }
         }
     }
@@ -440,9 +450,19 @@ class KvmService : Service() {
             return
         }
         val horizontal = edge == Edge.LEFT || edge == Edge.RIGHT
-        val ratio = (if (horizontal) ev.rawY / screenH else ev.rawX / screenW).coerceIn(0f, 1f)
-        KvmState.log("mouse tocou a borda ${edge.label}")
-        startCrossing(edge, peer, ratio)
+        val mCoord = if (horizontal) ev.rawY else ev.rawX
+        val mMax = if (horizontal) screenH else screenW
+        val ratio = (mCoord / mMax).coerceIn(0f, 1f)
+        val latestPeer = KvmState.peers.value[peer.host.hostAddress] ?: peer
+        val sMax = if (horizontal) latestPeer.height else latestPeer.width
+        val axis = if (horizontal) "Y" else "X"
+        if (sMax > 0) {
+            val targetCoord = (ratio * sMax).toInt()
+            KvmState.log("borda ${edge.label}: Mestre(${screenW}x${screenH}) $axis=${mCoord.toInt()}/$mMax -> Escravo(${latestPeer.width}x${latestPeer.height}) ${axis}_alvo=$targetCoord (razão ${"%.3f".format(ratio)})")
+        } else {
+            KvmState.log("borda ${edge.label}: Mestre(${screenW}x${screenH}) $axis=${mCoord.toInt()}/$mMax (razão ${"%.3f".format(ratio)})")
+        }
+        startCrossing(edge, latestPeer, ratio)
     }
 
     fun simulateEnter(edge: Edge): Boolean {
@@ -509,15 +529,25 @@ class KvmService : Service() {
         }
     }
 
-    /** O escravo devolveu a seta: solta o mouse e acende a tela do Mestre. */
-    private fun finishRemote() {
-        if (remotePeer == null) return
+    /** O escravo devolveu a seta: solta o mouse, calcula coordenada de retorno e acende a tela do Mestre. */
+    private fun finishRemote(retRatio: Float = -1f) {
+        val p = remotePeer ?: return
         remotePeer = null
         remoteActive = false
         grabbed = false
         runCatching {
             priv?.stopRemote()
             priv?.wakeScreen()
+        }
+        if (retRatio in 0f..1f) {
+            val edge = KvmState.edges.value.entries.firstOrNull { it.value.host == p.host }?.key
+            val horizontal = edge == Edge.LEFT || edge == Edge.RIGHT || edge == null
+            val mMax = if (horizontal) screenH else screenW
+            val sMax = if (horizontal) p.height else p.width
+            val axis = if (horizontal) "Y" else "X"
+            val mTarget = (retRatio * mMax).toInt()
+            val sOrig = if (sMax > 0) "${(retRatio * sMax).toInt()}/$sMax" else "razão ${"%.3f".format(retRatio)}"
+            KvmState.log("retorno ao Mestre: Escravo $axis=$sOrig -> Mestre(${screenW}x${screenH}) ${axis}_alvo=$mTarget/$mMax")
         }
         KvmState.setStatus("Seta de volta no Mestre")
     }
@@ -762,8 +792,15 @@ class KvmService : Service() {
 
     private fun leaveToMaster() {
         val m = masterAddr
+        val e = entry
+        val horizontal = e == Edge.LEFT || e == Edge.RIGHT
+        val cur = if (horizontal) py else px
+        val max = if (horizontal) spanH else spanW
+        val retRatio = if (max > 0f) (cur / max).coerceIn(0f, 1f) else -1f
+        val axis = if (horizontal) "Y" else "X"
+        KvmState.log("saindo do Escravo(${screenW}x${screenH}): $axis=${cur.toInt()}/${max.toInt()} (razão ${"%.3f".format(retRatio)})")
         deactivate()
-        if (m != null) Net.ret(m)
+        if (m != null) Net.ret(m, retRatio)
     }
 
     /** Solta botões e guarda a altura exata da saída sem dar salto brusco na tela. */
