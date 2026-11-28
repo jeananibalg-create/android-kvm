@@ -215,7 +215,7 @@ class KvmService : Service() {
         } else {
             bg.launch {
                 while (isActive) {
-                    Net.hello(Build.MODEL, spanW.toInt(), spanH.toInt())
+                    Net.hello(Build.MODEL, screenW, screenH)
                     val m = masterAddr
                     if (active && m != null) Net.ping(m)
                     delay(2000)
@@ -579,7 +579,7 @@ class KvmService : Service() {
         reportsInSession = 0
         placing = true
         active = true
-        Net.ack(from, session, spanW.toInt(), spanH.toInt())
+        Net.ack(from, session, screenW, screenH)
         KvmState.setStatus("Seta do Mestre ativa")
         bg.launch {
             try {
@@ -697,78 +697,35 @@ class KvmService : Service() {
         val horizontal = e == Edge.LEFT || e == Edge.RIGHT
         val target = if (horizontal) ratio * screenH else ratio * screenW
 
-        // Salto direto sem slam se já temos calibração e posição estacionada
-        if (hasCalibrated && parkedAxis >= 0f) {
-            val delta = ((target - parkedAxis) / calibratedGain).toInt().coerceIn(-1200, 1200)
-            val edgePull = if (e == Edge.LEFT) -12 else if (e == Edge.RIGHT) 12 else 0
-            val edgePullY = if (e == Edge.TOP) -12 else if (e == Edge.BOTTOM) 12 else 0
+        // Modelo One UI DeX: ancora na origem da borda (topo = 0) e avança em passos lineares
+        // abaixo do limiar de aceleração do Android (~1.55x de ganho constante em passos de 20 hid)
+        val slamX = if (e == Edge.LEFT) -1 else if (e == Edge.RIGHT) 1 else -1
+        val slamY = if (e == Edge.TOP) -1 else if (e == Edge.BOTTOM) 1 else -1
+        p.mousePlace(slamX, slamY, 0, 0)
+        Thread.sleep(8)
+
+        val linearGain = 1.55f
+        var remaining = (target / linearGain).toInt()
+        val stepSize = 20
+        while (remaining > 0 && active) {
+            val step = minOf(remaining, stepSize)
             if (horizontal) {
-                p.mouseReport(0, edgePull, delta, 0, 0)
-                py = target.coerceIn(0f, spanH)
-                px = if (e == Edge.LEFT) 0f else spanW
+                p.mouseReport(0, 0, step, 0, 0)
             } else {
-                p.mouseReport(0, delta, edgePullY, 0, 0)
-                px = target.coerceIn(0f, spanW)
-                py = if (e == Edge.TOP) 0f else spanH
+                p.mouseReport(0, step, 0, 0, 0)
             }
-            parkedAxis = target
-            KvmState.log("seta posicionada (direto): alvo ${target.toInt()}")
-            return
+            remaining -= step
+            Thread.sleep(1)
         }
 
-        if (!showProbe()) {
-            KvmState.log("escravo sem permissão de sobrepor apps: altura aproximada")
-            p.mousePlace(sx, sy, mx, my)
-            return
+        if (horizontal) {
+            px = if (e == Edge.LEFT) 0f else spanW
+            py = target.coerceIn(0f, spanH)
+        } else {
+            px = target.coerceIn(0f, spanW)
+            py = if (e == Edge.TOP) 0f else spanH
         }
-        try {
-            val inwardX = if (e == Edge.LEFT) 40 else if (e == Edge.RIGHT) -40 else 0
-            val inwardY = if (e == Edge.TOP) 40 else if (e == Edge.BOTTOM) -40 else 0
-            p.mouseReport(0, inwardX, inwardY, 0, 0)
-            Thread.sleep(15)
-            val seq0 = probeSeq
-            if (!wakeCursorProbe(p, seq0, horizontal, 400)) {
-                KvmState.log("sem leitura do ponteiro: altura aproximada")
-                p.mousePlace(sx, sy, mx, my)
-                return
-            }
-            var gain = calibratedGain
-            for (i in 0 until 5) {
-                val cur = if (horizontal) probeY else probeX
-                val err = target - cur
-                if (abs(err) <= 5f) break
-                val send = (err / gain).toInt().coerceIn(-700, 700)
-                if (send == 0) break
-                val seq = probeSeq
-                if (horizontal) p.mouseReport(0, 0, send, 0, 0) else p.mouseReport(0, send, 0, 0, 0)
-                waitHover(seq, 120)
-                Thread.sleep(20)
-                val moved = (if (horizontal) probeY else probeX) - cur
-                if (abs(moved) > 4f) {
-                    gain = (moved / send).coerceIn(0.4f, 6f)
-                    calibratedGain = gain
-                    hasCalibrated = true
-                }
-            }
-            val now = if (horizontal) probeY else probeX
-            if (horizontal) {
-                py = now.coerceIn(0f, spanH)
-                px = if (e == Edge.LEFT) 0f else spanW
-                parkedAxis = py
-            } else {
-                px = now.coerceIn(0f, spanW)
-                py = if (e == Edge.TOP) 0f else spanH
-                parkedAxis = px
-            }
-            // Encosta suavemente na borda de entrada sem alterar a altura
-            if (e == Edge.LEFT) p.mouseReport(0, -60, 0, 0, 0)
-            else if (e == Edge.RIGHT) p.mouseReport(0, 60, 0, 0, 0)
-            else if (e == Edge.TOP) p.mouseReport(0, 0, -60, 0, 0)
-            else if (e == Edge.BOTTOM) p.mouseReport(0, 0, 60, 0, 0)
-            KvmState.log("seta posicionada: alvo ${target.toInt()}, atual ${now.toInt()}")
-        } finally {
-            hideProbe()
-        }
+        KvmState.log("seta posicionada (DeX ${screenW}x${screenH}): alvo ${target.toInt()}")
     }
 
     private fun onReport(b: ByteBuffer) {
