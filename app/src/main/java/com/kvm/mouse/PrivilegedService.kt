@@ -245,10 +245,6 @@ class PrivilegedService : IPrivileged.Stub() {
         buttons = 0
     }
 
-    /**
-     * Nós /dev/input/eventN de mouses: têm REL_X e REL_Y (e de preferência BTN_LEFT).
-     * Kernels Android normalmente NÃO têm o handler "mouse", então não dá para filtrar por ele.
-     */
     /** Mouses = dispositivos com REL_X e REL_Y (de preferência com BTN_LEFT). */
     private fun findMouseNodes(): List<String> {
         val nodes = runCatching { listInputNodes() }.getOrDefault(emptyList())
@@ -434,7 +430,7 @@ class PrivilegedService : IPrivileged.Stub() {
             Thread.sleep(5)
             waited += 5
         }
-        dev.ready = true // não espera de novo, mesmo se o aviso não chegar
+        dev.ready = true
     }
 
     private fun writeReport(dev: UhidDev, buttons: Int, dx: Int, dy: Int, wheel: Int, pan: Int) {
@@ -502,7 +498,7 @@ class PrivilegedService : IPrivileged.Stub() {
             Os.write(dev.fd, b.array(), 0, 4)
         } catch (_: Throwable) {
         }
-        dev.alive = false // a thread de leitura fecha o fd
+        dev.alive = false
     }
 
     override fun diagnose(): String {
@@ -523,7 +519,7 @@ class PrivilegedService : IPrivileged.Stub() {
             try {
                 val fd = Os.open(path, OsConstants.O_RDONLY, 0)
                 val err = Evdev.grab(fd)
-                Os.close(fd) // fechar também solta a captura
+                Os.close(fd)
                 sb.appendLine(if (err == null) "abre OK, captura exclusiva OK" else "abre OK, captura FALHOU ($err)")
             } catch (t: Throwable) {
                 sb.appendLine("não abre (${t.message})")

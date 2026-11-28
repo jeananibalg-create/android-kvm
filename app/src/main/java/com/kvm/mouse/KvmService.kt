@@ -524,6 +524,7 @@ class KvmService : Service() {
             Net.ret(from)
             return
         }
+        measure()
         lastSession = session
         masterAddr = from
         KvmState.log("mouse virtual criado; entrando pela borda ${masterEdge.opposite.label} (razão ${"%.2f".format(ratio)})")
@@ -585,6 +586,8 @@ class KvmService : Service() {
                 screenH,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
@@ -617,6 +620,22 @@ class KvmService : Service() {
         return probeSeq != since
     }
 
+    /** Desperta o cursor do Android enviando pequenos pulsos até a sonda detectar o primeiro hover. */
+    private fun wakeCursorProbe(p: IPrivileged, since: Int, horizontal: Boolean, timeoutMs: Long): Boolean {
+        val t0 = SystemClock.elapsedRealtime()
+        var sign = 1
+        while (probeSeq == since && SystemClock.elapsedRealtime() - t0 < timeoutMs) {
+            if (horizontal) {
+                p.mouseReport(0, 0, sign * 2, 0, 0)
+            } else {
+                p.mouseReport(0, sign * 2, 0, 0, 0)
+            }
+            sign = -sign
+            Thread.sleep(25)
+        }
+        return probeSeq != since
+    }
+
     /** Espera o ponteiro parar (sem novos eventos por ~50 ms). */
     private fun waitSettled(maxMs: Long) {
         val t0 = SystemClock.elapsedRealtime()
@@ -636,7 +655,7 @@ class KvmService : Service() {
 
     /**
      * O Android aplica aceleração ao mouse, então não dá para saber quantos pixels cada movimento vira.
-     * Por isso mede a posição real (sonda) e corrige em até 8 passos, aprendendo o ganho a cada passo.
+     * Por isso mede a posição real (sonda) e corrige em até 10 passos, aprendendo o ganho a cada passo.
      * Sem a permissão "sobrepor apps" no escravo, cai no método aproximado.
      */
     private fun placeCursor(p: IPrivileged, e: Edge, ratio: Float, sx: Int, sy: Int, mx: Int, my: Int) {
@@ -648,15 +667,7 @@ class KvmService : Service() {
         try {
             val horizontal = e == Edge.LEFT || e == Edge.RIGHT // entrada pela esquerda/direita: ajusta o Y
             val seq0 = probeSeq
-            // 3 px para cada lado, só para obter a primeira leitura do ponteiro
-            if (horizontal) {
-                p.mouseReport(0, 0, 3, 0, 0)
-                p.mouseReport(0, 0, -3, 0, 0)
-            } else {
-                p.mouseReport(0, 3, 0, 0, 0)
-                p.mouseReport(0, -3, 0, 0, 0)
-            }
-            if (!waitHover(seq0, 1500)) {
+            if (!wakeCursorProbe(p, seq0, horizontal, 1500)) {
                 KvmState.log("sem leitura do ponteiro: altura aproximada")
                 p.mousePlace(sx, sy, mx, my)
                 return
@@ -667,12 +678,12 @@ class KvmService : Service() {
             p.mousePlace(slamX, slamY, 0, 0)
             waitSettled(600)
 
-            val target = if (horizontal) ratio * screenH else ratio * screenW
+            val target = if (horizontal) ratio * spanH else ratio * spanW
             var gain = 1f
-            for (i in 0 until 8) {
+            for (i in 0 until 10) {
                 val cur = if (horizontal) probeY else probeX
                 val err = target - cur
-                if (abs(err) <= 8f) break
+                if (abs(err) <= 4f) break
                 val send = (err / gain).toInt().coerceIn(-700, 700)
                 if (send == 0) break
                 val seq = probeSeq
