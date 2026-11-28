@@ -122,9 +122,11 @@ class KvmService : Service() {
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            priv = IPrivileged.Stub.asInterface(service)
+            val p = IPrivileged.Stub.asInterface(service)
+            priv = p
             KvmState.shizuku.value = true
             KvmState.log("Shizuku: serviço privilegiado conectado")
+            if (!isMaster) bg.launch { runCatching { p.mouseCreate() } }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -685,7 +687,7 @@ class KvmService : Service() {
         try {
             val horizontal = e == Edge.LEFT || e == Edge.RIGHT // entrada pela esquerda/direita: ajusta o Y
             val seq0 = probeSeq
-            if (!wakeCursorProbe(p, seq0, horizontal, 1500)) {
+            if (!wakeCursorProbe(p, seq0, horizontal, 250)) {
                 KvmState.log("sem leitura do ponteiro: altura aproximada")
                 p.mousePlace(sx, sy, mx, my)
                 return
@@ -757,13 +759,14 @@ class KvmService : Service() {
         if (m != null) Net.ret(m)
     }
 
-    /** Solta botões e destrói o mouse virtual (o cursor nativo some na hora). */
+    /** Solta botões e recolhe o cursor para o canto sem destruir o /dev/uhid (evita 1,5s de atraso). */
     private fun deactivate() {
         if (!active) return
         active = false
+        placing = false
         try {
             priv?.mouseReport(0, 0, 0, 0, 0)
-            priv?.mouseDestroy()
+            priv?.mousePlace(1, 1, 0, 0)
         } catch (_: Throwable) {
         }
         KvmState.setStatus("Seta devolvida ao Mestre")
