@@ -547,12 +547,14 @@ class KvmService : Service() {
         push = 0f
         reportsInSession = 0
         active = true
-        Net.ack(from, session) // o Mestre já pode soltar o mouse; os movimentos esperam o posicionamento terminar
+        Net.ack(from, session)
         KvmState.setStatus("Seta do Mestre ativa")
-        try {
-            placeCursor(p, e, ratio, sx, sy, mx, my)
-        } catch (t: Throwable) {
-            KvmState.log("erro ao posicionar a seta: ${t.message}")
+        bg.launch {
+            try {
+                placeCursor(p, e, ratio, sx, sy, mx, my)
+            } catch (t: Throwable) {
+                KvmState.log("erro ao posicionar a seta: ${t.message}")
+            }
         }
     }
 
@@ -582,8 +584,8 @@ class KvmService : Service() {
                 false
             }
             val lp = WindowManager.LayoutParams(
-                screenW,
-                screenH,
+                spanW.toInt().coerceAtLeast(1),
+                spanH.toInt().coerceAtLeast(1),
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -626,12 +628,12 @@ class KvmService : Service() {
         var sign = 1
         while (probeSeq == since && SystemClock.elapsedRealtime() - t0 < timeoutMs) {
             if (horizontal) {
-                p.mouseReport(0, 0, sign * 2, 0, 0)
+                p.mouseReport(0, 0, sign * 4, 0, 0)
             } else {
-                p.mouseReport(0, sign * 2, 0, 0, 0)
+                p.mouseReport(0, sign * 4, 0, 0, 0)
             }
             sign = -sign
-            Thread.sleep(25)
+            Thread.sleep(15)
         }
         return probeSeq != since
     }
