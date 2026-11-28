@@ -18,8 +18,7 @@ enum class Edge(val label: String) {
             LEFT -> RIGHT
             RIGHT -> LEFT
             TOP -> BOTTOM
-            BOTTOM -> TOP
-        }
+            BOTTOM -> TOP        }
 }
 
 data class PeerDevice(val name: String, val host: InetAddress)
@@ -32,8 +31,8 @@ object KvmState {
     val shizuku = MutableStateFlow(false)
     val status = MutableStateFlow("")
     val logLines = MutableStateFlow<List<String>>(emptyList())
-    val peers = MutableStateFlow>(emptyMap())
-    val edges = MutableStateFlow>(emptyMap())
+    val peers = MutableStateFlow<Map<String, PeerDevice>>(emptyMap())
+    val edges = MutableStateFlow<Map<Edge, PeerDevice>>(emptyMap())
 
     @Volatile var armed = true
 
