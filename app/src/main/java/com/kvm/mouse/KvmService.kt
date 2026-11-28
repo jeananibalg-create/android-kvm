@@ -793,15 +793,16 @@ class KvmService : Service() {
         if (m != null) Net.ret(m, retRatio)
     }
 
-    /** Solta botões e guarda a altura exata da saída sem dar salto brusco na tela. */
+    /** Esquece completamente a posição anterior ao devolver a seta ao Mestre. */
     private fun deactivate() {
         if (!active) return
         active = false
         placing = false
-        val e = entry
-        if (e != null) {
-            parkedAxis = if (e == Edge.LEFT || e == Edge.RIGHT) py else px
-        }
+        entry = null
+        px = 0f
+        py = 0f
+        push = 0f
+        parkedAxis = -1f
         try {
             priv?.mouseReport(0, 0, 0, 0, 0)
         } catch (_: Throwable) {
