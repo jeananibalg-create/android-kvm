@@ -330,19 +330,8 @@ class KvmService : Service() {
         }
     }
 
-    private fun typeName(t: Byte) = when (t) {
-        Proto.ENTER -> "ENTER"
-        Proto.ACK -> "ACK"
-        Proto.LEAVE -> "LEAVE"
-        Proto.RETURN -> "RETURN"
-        else -> "tipo $t"
-    }
-
     private fun onPacket(b: ByteBuffer, from: InetAddress) {
         val type = b.get()
-        if (type == Proto.ENTER || type == Proto.ACK || type == Proto.LEAVE || type == Proto.RETURN) {
-            KvmState.log("recebido ${typeName(type)} de ${from.hostAddress}")
-        }
         when (type) {
             Proto.REPORT -> if (!isMaster && active) onReport(b)
             Proto.ENTER -> if (!isMaster) onEnter(from, Edge.entries[b.get().toInt()], b.getFloat(), b.getInt())
@@ -438,9 +427,13 @@ class KvmService : Service() {
         Net.enter(peer.host, edge, ratio, pendingSession)
         KvmState.log("ENTER enviado a ${peer.host.hostAddress} (sessão $pendingSession)")
         // Se o escravo não confirmar, o mouse nunca é preso.
+        val session = pendingSession
         ui.launch {
             delay(1500)
-            if (remotePeer === peer && !remoteActive) abortRemote("Escravo não respondeu (sem ACK)")
+            // compara a sessão: um aviso antigo não pode abortar uma travessia nova
+            if (pendingSession == session && remotePeer === peer && !remoteActive) {
+                abortRemote("Escravo não respondeu (sem ACK)")
+            }
         }
     }
 
@@ -449,6 +442,7 @@ class KvmService : Service() {
         if (remoteActive || session != pendingSession) return
         remoteActive = true
         lastPing = SystemClock.elapsedRealtime()
+        KvmState.log("ACK recebido; pedindo a captura do mouse ao Shizuku")
         bg.launch {
             val mode = try {
                 priv?.startRemote(p.host.hostAddress ?: "", KvmState.PORT) ?: 0

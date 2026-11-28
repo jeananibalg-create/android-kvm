@@ -57,6 +57,52 @@ private val NAME_RE = Regex("N: Name=\"(.*)\"")
 private val HANDLERS_RE = Regex("H: Handlers=(.*)")
 private val EVENT_RE = Regex("event(\\d+)")
 private val REL_RE = Regex("B: REL=([0-9a-fA-F ]+)")
+
+private class InputNode(val path: String, val name: String, val rel: Set<Int>, val key: Set<Int>)
+
+private val GE_PATH_RE = Regex("(/dev/input/event\\d+)")
+private val GE_NAME_RE = Regex("name:\\s+\"(.*)\"")
+private val GE_HEADER_RE = Regex("^\\s+(\\w+) \\((\\w+)\\):(.*)$")
+private val GE_CONT_RE = Regex("^[\\s0-9a-fA-F]+$")
+
+private fun hexTokens(s: String): List<Int> = s.trim().split(Regex("\\s+")).mapNotNull { it.toIntOrNull(16) }
+
+private fun exec(vararg cmd: String): String {
+    val proc = ProcessBuilder(*cmd).redirectErrorStream(true).start()
+    val text = proc.inputStream.bufferedReader().readText()
+    proc.waitFor()
+    return text
+}
+
+/** Lista os dispositivos de entrada com `getevent -p` (funciona no uid shell; /proc/bus/input/devices é bloqueado no Android 16+). */
+private fun listInputNodes(): List<InputNode> {
+    val out = ArrayList<InputNode>()
+    val text = exec("/system/bin/getevent", "-p")
+    for (block in text.split("add device ").drop(1)) {
+        val path = GE_PATH_RE.find(block)?.groupValues?.get(1) ?: continue
+        val name = GE_NAME_RE.find(block)?.groupValues?.get(1) ?: ""
+        val rel = HashSet<Int>()
+        val key = HashSet<Int>()
+        var cur: MutableSet<Int>? = null
+        for (line in block.lines()) {
+            val h = GE_HEADER_RE.find(line)
+            if (h != null) {
+                cur = when (h.groupValues[1]) {
+                    "REL" -> rel
+                    "KEY" -> key
+                    else -> null
+                }
+                cur?.addAll(hexTokens(h.groupValues[3]))
+            } else if (cur != null && GE_CONT_RE.matches(line)) {
+                cur.addAll(hexTokens(line))
+            } else {
+                cur = null
+            }
+        }
+        out += InputNode(path, name, rel, key)
+    }
+    return out
+}
 private val KEY_RE = Regex("B: KEY=([0-9a-fA-F ]+)")
 
 /** Testa um bit na máscara impressa em /proc/bus/input/devices (palavras em hex, da mais alta para a mais baixa). */
@@ -203,7 +249,16 @@ class PrivilegedService : IPrivileged.Stub() {
      * Nós /dev/input/eventN de mouses: têm REL_X e REL_Y (e de preferência BTN_LEFT).
      * Kernels Android normalmente NÃO têm o handler "mouse", então não dá para filtrar por ele.
      */
+    /** Mouses = dispositivos com REL_X e REL_Y (de preferência com BTN_LEFT). */
     private fun findMouseNodes(): List<String> {
+        val nodes = runCatching { listInputNodes() }.getOrDefault(emptyList())
+            .filter { it.name != UHID_NAME && 0 in it.rel && 1 in it.rel }
+        if (nodes.isEmpty()) return findMouseNodesProc()
+        val strict = nodes.filter { BTN_LEFT in it.key }
+        return strict.ifEmpty { nodes }.map { it.path }
+    }
+
+    private fun findMouseNodesProc(): List<String> {
         val strict = mutableListOf<String>()
         val loose = mutableListOf<String>()
         val text = try {
@@ -482,16 +537,19 @@ class PrivilegedService : IPrivileged.Stub() {
                 "FALHA (${t.message})"
             }
         )
-        sb.appendLine("dispositivos de entrada:")
+        sb.appendLine("dispositivos de entrada (getevent -p):")
         try {
-            for (block in File("/proc/bus/input/devices").readText().split("\n\n")) {
-                val name = NAME_RE.find(block)?.groupValues?.get(1) ?: continue
-                val handlers = HANDLERS_RE.find(block)?.groupValues?.get(1)?.trim() ?: ""
-                val rel = if (REL_RE.containsMatchIn(block)) " [REL]" else ""
-                sb.appendLine("  $name | $handlers$rel")
+            val all = listInputNodes()
+            if (all.isEmpty()) sb.appendLine("  nenhum listado")
+            for (n in all) {
+                val tags = buildString {
+                    if (0 in n.rel && 1 in n.rel) append(" [mouse REL]")
+                    if (BTN_LEFT in n.key) append(" [BTN_LEFT]")
+                }
+                sb.appendLine("  ${n.path} | ${n.name}$tags")
             }
         } catch (t: Throwable) {
-            sb.appendLine("  (não leu /proc/bus/input/devices: ${t.message})")
+            sb.appendLine("  falhou: ${t.message}")
         }
         return sb.toString()
     }
