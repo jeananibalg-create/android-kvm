@@ -35,19 +35,16 @@ object KvmState {
     val peers = MutableStateFlow>(emptyMap())
     val edges = MutableStateFlow>(emptyMap())
 
-    /** Só dispara a travessia se o ponteiro já saiu da faixa da borda desde a última vez. */
     @Volatile var armed = true
 
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
 
-    /** Registro de eventos exibido na tela (últimas 40 entradas). */
     @Synchronized
     fun log(msg: String) {
         val line = "${clock.format(Date())} $msg"
         logLines.update { (it + line).takeLast(40) }
     }
 
-    /** Atualiza o status e registra no log só quando muda. */
     fun setStatus(msg: String) {
         if (status.value != msg) {
             status.value = msg

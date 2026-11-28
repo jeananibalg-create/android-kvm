@@ -82,7 +82,6 @@ class KvmService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var mcastLock: WifiManager.MulticastLock? = null
 
-    // ---- Mestre (INALTERADO) ----
     private val strips = mutableListOf<View>()
     private var screenW = 1080
     private var screenH = 2400
@@ -92,7 +91,6 @@ class KvmService : Service() {
     @Volatile private var pendingSession = 0
     @Volatile private var lastPing = 0L
 
-    // ---- Escravo ----
     @Volatile private var active = false
     @Volatile private var placing = false
     private var entry: Edge? = null
@@ -103,7 +101,6 @@ class KvmService : Service() {
     private var push = 0f
     private var reportsInSession = 0
 
-    // Sonda: janela transparente temporária que lê a posição real do ponteiro durante o posicionamento
     private val mainHandler = Handler(Looper.getMainLooper())
     private var probe: View? = null
     @Volatile private var probeX = 0f
@@ -112,7 +109,6 @@ class KvmService : Service() {
     @Volatile private var spanW = 1080f
     @Volatile private var spanH = 2400f
 
-    // ---- Shizuku ----
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
             .daemon(false).processNameSuffix("kvm").debuggable(false).version(31)
@@ -151,7 +147,6 @@ class KvmService : Service() {
         }
     }
 
-    // Fallback (só se a captura exclusiva falhar): volta a apagar a tela se o mouse a acender.
     private val screenOn = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (remoteActive && !grabbed) runCatching { priv?.sleepScreen() }
@@ -246,8 +241,6 @@ class KvmService : Service() {
         }
         super.onDestroy()
     }
-
-    // ------------------------------------------------------------------ infraestrutura
 
     private fun startInForeground() {
         getSystemService(NotificationManager::class.java)
@@ -359,8 +352,6 @@ class KvmService : Service() {
             }
         }
     }
-
-    // ------------------------------------------------------------------ MESTRE (INALTERADO)
 
     private fun rebuildStrips() {
         strips.forEach { runCatching { wm.removeView(it) } }
@@ -496,8 +487,6 @@ class KvmService : Service() {
         KvmState.setStatus(reason)
     }
 
-    // ------------------------------------------------------------------ ESCRAVO (OTIMIZADO)
-
     private fun onEnter(from: InetAddress, masterEdge: Edge, ratio: Float, session: Int) {
         if (session == lastSession) {
             Net.ack(from, session)
@@ -544,7 +533,6 @@ class KvmService : Service() {
         Net.ack(from, session)
         KvmState.setStatus("Seta do Mestre ativa")
 
-        // Roda fora da thread UDP para nunca engasgar o recebimento de pacotes
         thread(name = "kvm-place", isDaemon = true) {
             try {
                 placeCursor(p, e, ratio, sx, sy, mx, my)
@@ -555,8 +543,6 @@ class KvmService : Service() {
             }
         }
     }
-
-    // ---- posicionamento sem aceleração e sem travar a rede ----
 
     private fun onMain(block: () -> Unit) {
         val latch = CountDownLatch(1)
@@ -618,10 +604,6 @@ class KvmService : Service() {
         return probeSeq != since
     }
 
-    /**
-     * Posiciona o ponteiro usando passos curtos (<= 24 px) que não disparam a curva de aceleração do Android,
-     * evitando que a seta escape para o fundo da tela e garantindo troca rápida.
-     */
     private fun placeCursor(p: IPrivileged, e: Edge, ratio: Float, sx: Int, sy: Int, mx: Int, my: Int) {
         if (!showProbe()) {
             p.mousePlace(sx, sy, mx, my)
@@ -642,7 +624,6 @@ class KvmService : Service() {
                 return
             }
 
-            // Encosta apenas na borda de entrada (não joga para o topo/fundo)
             val slamX = if (e == Edge.LEFT) -1 else if (e == Edge.RIGHT) 1 else 0
             val slamY = if (e == Edge.TOP) -1 else if (e == Edge.BOTTOM) 1 else 0
             if (slamX != 0 || slamY != 0) {
@@ -653,7 +634,6 @@ class KvmService : Service() {
             val target = if (horizontal) ratio * screenH else ratio * screenW
             val t0 = SystemClock.elapsedRealtime()
 
-            // Passos curtos de até 24 px evitam a aceleração exponencial do Android
             while (active && SystemClock.elapsedRealtime() - t0 < 220) {
                 val cur = if (horizontal) probeY else probeX
                 val err = target - cur

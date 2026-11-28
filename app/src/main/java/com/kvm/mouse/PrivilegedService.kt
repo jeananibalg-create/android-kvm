@@ -19,7 +19,6 @@ import java.nio.ByteOrder
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 
-// ---- constantes do kernel (linux/input-event-codes.h e linux/uhid.h) ----
 private const val EV_SYN = 0
 private const val EV_KEY = 1
 private const val EV_REL = 2
@@ -39,10 +38,9 @@ private const val UHID_OPEN = 4
 private const val UHID_CLOSE = 5
 private const val UHID_CREATE2 = 11
 private const val UHID_INPUT2 = 12
-private const val UHID_CREATE_SIZE = 4376 // 4 (tipo) + 4372 (struct uhid_create2_req)
+private const val UHID_CREATE_SIZE = 4376
 private const val UHID_NAME = "Samsung Bluetooth Mouse KVM"
 
-// Mouse HID: 5 botões, X/Y 16 bits relativos, roda vertical e horizontal (AC Pan). Relatório de 7 bytes.
 private val HID_DESC: ByteArray = intArrayOf(
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
     0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02,
@@ -74,7 +72,6 @@ private fun exec(vararg cmd: String): String {
     return text
 }
 
-/** Lista os dispositivos de entrada com `getevent -p` (funciona no uid shell; /proc/bus/input/devices é bloqueado no Android 16+). */
 private fun listInputNodes(): List<InputNode> {
     val out = ArrayList<InputNode>()
     val text = exec("/system/bin/getevent", "-p")
@@ -105,7 +102,6 @@ private fun listInputNodes(): List<InputNode> {
 }
 private val KEY_RE = Regex("B: KEY=([0-9a-fA-F ]+)")
 
-/** Testa um bit na máscara impressa em /proc/bus/input/devices (palavras em hex, da mais alta para a mais baixa). */
 private fun bitSet(mask: String?, bit: Int, wordBits: Int): Boolean {
     val words = mask?.trim()?.split(Regex("\\s+")) ?: return false
     val idx = words.size - 1 - bit / wordBits
@@ -121,14 +117,12 @@ private fun ByteBuffer.putFixed(s: String, len: Int) {
     position(start + len)
 }
 
-/** EVIOCGRAB: entrega o dispositivo só a quem o abriu; o Android (InputReader) deixa de receber eventos dele. */
 private object Evdev {
     private const val EVIOCGRAB = 0x40044590
     private val os: Any? = runCatching {
         Class.forName("libcore.io.Libcore").getField("os").get(null)
     }.getOrNull()
 
-    /** null = capturou; senão, o motivo da falha. */
     fun grab(fd: FileDescriptor): String? {
         val o = os ?: return "Libcore.os inacessível"
         return try {
@@ -156,7 +150,6 @@ private fun resolveInjector(): (InputEvent) -> Unit {
     throw IllegalStateException("InputManager indisponível", last)
 }
 
-/** Roda no processo do Shizuku (uid shell). Não tem acesso a Context. */
 class PrivilegedService : IPrivileged.Stub() {
 
     private val inject: (InputEvent) -> Unit by lazy { resolveInjector() }
@@ -178,10 +171,6 @@ class PrivilegedService : IPrivileged.Stub() {
     override fun sleepScreen() {
         key(KeyEvent.KEYCODE_SLEEP)
     }
-
-    // =====================================================================
-    // MESTRE: lê o mouse físico direto do kernel, prende (EVIOCGRAB) e envia por UDP
-    // =====================================================================
 
     private class Session {
         @Volatile var alive = true
@@ -245,7 +234,6 @@ class PrivilegedService : IPrivileged.Stub() {
         buttons = 0
     }
 
-    /** Mouses = dispositivos com REL_X e REL_Y (de preferência com BTN_LEFT). */
     private fun findMouseNodes(): List<String> {
         val nodes = runCatching { listInputNodes() }.getOrDefault(emptyList())
             .filter { it.name != UHID_NAME && 0 in it.rel && 1 in it.rel }
@@ -278,7 +266,7 @@ class PrivilegedService : IPrivileged.Stub() {
     }
 
     private fun readLoop(fd: FileDescriptor, sess: Session, s: DatagramSocket, addr: InetAddress, port: Int) {
-        val evSize = if (Process.is64Bit()) 24 else 16 // struct input_event
+        val evSize = if (Process.is64Bit()) 24 else 16
         val buf = ByteArray(evSize * 64)
         val bb = ByteBuffer.wrap(buf).order(ByteOrder.nativeOrder())
         val pfd = arrayOf(StructPollfd().also {
@@ -355,10 +343,6 @@ class PrivilegedService : IPrivileged.Stub() {
         }
     }
 
-    // =====================================================================
-    // ESCRAVO: mouse Bluetooth HID virtual no kernel (/dev/uhid)
-    // =====================================================================
-
     private class UhidDev(val fd: FileDescriptor) {
         @Volatile var alive = true
         @Volatile var ready = false
@@ -391,8 +375,8 @@ class PrivilegedService : IPrivileged.Stub() {
         b.putFixed("kvm/uhid", 64)
         b.putFixed("kvm-uhid-0", 64)
         b.putShort(HID_DESC.size.toShort())
-        b.putShort(0x05) // BUS_BLUETOOTH
-        b.putInt(0x04E8) // Samsung
+        b.putShort(0x05)
+        b.putInt(0x04E8)
         b.putInt(0x7021)
         b.putInt(0x0100)
         b.putInt(0)
@@ -464,7 +448,6 @@ class PrivilegedService : IPrivileged.Stub() {
         } while (rx != 0 || ry != 0)
     }
 
-    /** Encosta o cursor na borda de entrada (slam) e depois desloca pela outra borda em passos curtos sem aceleração. */
     override fun mousePlace(slamX: Int, slamY: Int, moveX: Int, moveY: Int) {
         val dev = uhid ?: return
         waitReady(dev)
