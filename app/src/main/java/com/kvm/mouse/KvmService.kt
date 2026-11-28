@@ -117,7 +117,7 @@ class KvmService : Service() {
     // ---- Shizuku ----
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
-            .daemon(false).processNameSuffix("kvm").debuggable(false).version(31)
+            .daemon(false).processNameSuffix("kvm").debuggable(false).version(39)
     }
 
     private val connection = object : ServiceConnection {
@@ -183,6 +183,13 @@ class KvmService : Service() {
 
         Shizuku.addBinderReceivedListenerSticky(binderListener)
         Shizuku.addRequestPermissionResultListener(permListener)
+        bindPrivileged()
+        bg.launch {
+            while (isActive) {
+                delay(2000)
+                if (priv == null) mainHandler.post { bindPrivileged() }
+            }
+        }
         getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, null)
 
         if (isMaster) {
