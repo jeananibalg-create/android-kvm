@@ -17,6 +17,8 @@ interface IPrivileged {
     oneway void mouseAbs(int absX, int absY) = 10;
     int getPointerSpeed() = 11;
     oneway void setPointerSpeed(int speed) = 12;
+    int getPointerSpeed() = 11;
+    oneway void setPointerSpeed(int speed) = 12;
     void mouseDestroy() = 8;
 
     // Relatório de diagnóstico (uhid, mouses, captura, injeção).
