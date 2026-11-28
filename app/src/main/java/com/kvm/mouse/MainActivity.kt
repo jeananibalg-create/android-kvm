@@ -78,7 +78,7 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(40), dp(20), dp(24))
         }
 
-        root.put(text("Android KVM 3.3", 24f), 0)
+        root.put(text("Android KVM 3.4", 24f), 0)
         ipText = text("", 14f, Color.rgb(102, 187, 106))
         root.put(ipText, 4)
         statusText = text("", 13f, Color.LTGRAY)
@@ -106,13 +106,14 @@ class MainActivity : Activity() {
 
         slaveHint = text(
             "Botão esquerdo, direito (menu/voltar), meio e roda funcionam nativamente: " +
-                "o escravo enxerga um mouse Bluetooth real. No DeX ative \"Fluxo do ponteiro para a tela do telefone\".",
+                "o escravo enxerga um mouse Bluetooth real. No DeX ative \"Fluxo do ponteiro para a tela do telefone\". " +
+                "Permita \"sobrepor apps\" também no escravo para a seta entrar na mesma altura da saída.",
             12f, Color.GRAY
         )
         root.put(slaveHint, 16)
 
         root.put(button("1. Autorizar Shizuku (Mestre e Escravo)") { requestShizuku() }, 16)
-        btnOverlay = button("2. Permitir sobrepor apps (Mestre)") {
+        btnOverlay = button("2. Permitir sobrepor apps (Mestre e Escravo)") {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         }
         root.put(btnOverlay, 8)

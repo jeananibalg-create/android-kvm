@@ -18,10 +18,13 @@ import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
@@ -41,6 +44,9 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.concurrent.thread
 
 class KvmService : Service() {
@@ -97,6 +103,13 @@ class KvmService : Service() {
     private var py = 0f
     private var push = 0f
     private var reportsInSession = 0
+
+    // Sonda: janela transparente temporária que lê a posição real do ponteiro durante o posicionamento
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var probe: View? = null
+    @Volatile private var probeX = 0f
+    @Volatile private var probeY = 0f
+    @Volatile private var probeSeq = 0
     @Volatile private var spanW = 1080f
     @Volatile private var spanH = 2400f
 
@@ -221,6 +234,7 @@ class KvmService : Service() {
         bg.cancel()
         Net.close()
         strips.forEach { runCatching { wm.removeView(it) } }
+        probe?.let { runCatching { wm.removeView(it) } }
         runCatching { unregisterReceiver(screenOn) }
         runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener) }
         runCatching { cpuLock?.release() }
@@ -532,12 +546,148 @@ class KvmService : Service() {
         push = 0f
         reportsInSession = 0
         active = true
-        try {
-            p.mousePlace(sx, sy, mx, my)
-        } catch (_: Throwable) {
-        }
-        Net.ack(from, session)
+        Net.ack(from, session) // o Mestre já pode soltar o mouse; os movimentos esperam o posicionamento terminar
         KvmState.setStatus("Seta do Mestre ativa")
+        try {
+            placeCursor(p, e, ratio, sx, sy, mx, my)
+        } catch (t: Throwable) {
+            KvmState.log("erro ao posicionar a seta: ${t.message}")
+        }
+    }
+
+    // ---- posicionamento da seta na mesma altura da saída (malha fechada) ----
+
+    private fun onMain(block: () -> Unit) {
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                block()
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(500, TimeUnit.MILLISECONDS)
+    }
+
+    private fun showProbe(): Boolean {
+        if (!Settings.canDrawOverlays(this)) return false
+        var ok = false
+        onMain {
+            val v = View(this)
+            v.setOnHoverListener { _, ev ->
+                probeX = ev.rawX
+                probeY = ev.rawY
+                probeSeq++
+                false
+            }
+            val lp = WindowManager.LayoutParams(
+                screenW,
+                screenH,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                fitInsetsTypes = 0
+            }
+            try {
+                wm.addView(v, lp)
+                probe = v
+                ok = true
+            } catch (t: Throwable) {
+                KvmState.log("sonda de posição falhou: ${t.message}")
+            }
+        }
+        return ok
+    }
+
+    private fun hideProbe() {
+        onMain {
+            probe?.let { runCatching { wm.removeView(it) } }
+            probe = null
+        }
+    }
+
+    private fun waitHover(since: Int, timeoutMs: Long): Boolean {
+        val t0 = SystemClock.elapsedRealtime()
+        while (probeSeq == since && SystemClock.elapsedRealtime() - t0 < timeoutMs) Thread.sleep(8)
+        return probeSeq != since
+    }
+
+    /** Espera o ponteiro parar (sem novos eventos por ~50 ms). */
+    private fun waitSettled(maxMs: Long) {
+        val t0 = SystemClock.elapsedRealtime()
+        var last = probeSeq
+        var quiet = 0L
+        while (SystemClock.elapsedRealtime() - t0 < maxMs && quiet < 50) {
+            Thread.sleep(10)
+            val s = probeSeq
+            if (s != last) {
+                last = s
+                quiet = 0
+            } else {
+                quiet += 10
+            }
+        }
+    }
+
+    /**
+     * O Android aplica aceleração ao mouse, então não dá para saber quantos pixels cada movimento vira.
+     * Por isso mede a posição real (sonda) e corrige em até 8 passos, aprendendo o ganho a cada passo.
+     * Sem a permissão "sobrepor apps" no escravo, cai no método aproximado.
+     */
+    private fun placeCursor(p: IPrivileged, e: Edge, ratio: Float, sx: Int, sy: Int, mx: Int, my: Int) {
+        if (!showProbe()) {
+            KvmState.log("escravo sem permissão de sobrepor apps: altura aproximada")
+            p.mousePlace(sx, sy, mx, my)
+            return
+        }
+        try {
+            val horizontal = e == Edge.LEFT || e == Edge.RIGHT // entrada pela esquerda/direita: ajusta o Y
+            val seq0 = probeSeq
+            // 3 px para cada lado, só para obter a primeira leitura do ponteiro
+            if (horizontal) {
+                p.mouseReport(0, 0, 3, 0, 0)
+                p.mouseReport(0, 0, -3, 0, 0)
+            } else {
+                p.mouseReport(0, 3, 0, 0, 0)
+                p.mouseReport(0, -3, 0, 0, 0)
+            }
+            if (!waitHover(seq0, 1500)) {
+                KvmState.log("sem leitura do ponteiro: altura aproximada")
+                p.mousePlace(sx, sy, mx, my)
+                return
+            }
+            // encosta na borda de entrada (só o eixo da entrada)
+            val slamX = if (e == Edge.LEFT) -1 else if (e == Edge.RIGHT) 1 else 0
+            val slamY = if (e == Edge.TOP) -1 else if (e == Edge.BOTTOM) 1 else 0
+            p.mousePlace(slamX, slamY, 0, 0)
+            waitSettled(600)
+
+            val target = if (horizontal) ratio * screenH else ratio * screenW
+            var gain = 1f
+            for (i in 0 until 8) {
+                val cur = if (horizontal) probeY else probeX
+                val err = target - cur
+                if (abs(err) <= 8f) break
+                val send = (err / gain).toInt().coerceIn(-700, 700)
+                if (send == 0) break
+                val seq = probeSeq
+                if (horizontal) p.mouseReport(0, 0, send, 0, 0) else p.mouseReport(0, send, 0, 0, 0)
+                waitHover(seq, 150)
+                Thread.sleep(30)
+                val moved = (if (horizontal) probeY else probeX) - cur
+                if (abs(moved) > 2f) gain = (moved / send).coerceIn(0.2f, 10f)
+            }
+            val now = if (horizontal) probeY else probeX
+            if (horizontal) py = now.coerceIn(0f, spanH) else px = now.coerceIn(0f, spanW)
+            KvmState.log("seta posicionada: alvo ${target.toInt()}, atual ${now.toInt()}")
+        } finally {
+            hideProbe()
+        }
     }
 
     private fun onReport(b: ByteBuffer) {
