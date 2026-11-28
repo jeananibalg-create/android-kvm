@@ -506,6 +506,22 @@ class PrivilegedService : IPrivileged.Stub() {
         dev.alive = false
     }
 
+    override fun getPointerSpeed(): Int {
+        return try {
+            exec("/system/bin/settings", "get", "system", "pointer_speed").trim().toIntOrNull() ?: 0
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    override fun setPointerSpeed(speed: Int) {
+        try {
+            val clamped = speed.coerceIn(-7, 7)
+            exec("/system/bin/settings", "put", "system", "pointer_speed", clamped.toString())
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun diagnose(): String {
         val sb = StringBuilder()
         sb.appendLine("uid=${Os.getuid()} android=${android.os.Build.VERSION.SDK_INT} 64bit=${Process.is64Bit()}")

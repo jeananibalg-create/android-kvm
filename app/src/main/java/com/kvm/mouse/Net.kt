@@ -61,8 +61,15 @@ object Net {
     }
 
     // Pacotes de controle são idempotentes: enviados em cópias para sobreviver a perdas.
-    fun enter(host: InetAddress, edge: Edge, ratio: Float, session: Int) =
-        post(host, frame(Proto.ENTER, 9) { put(edge.ordinal.toByte()); putFloat(ratio); putInt(session) }, 3)
+    fun enter(host: InetAddress, edge: Edge, ratio: Float, session: Int, pointerSpeed: Int = 0, mW: Int = 0, mH: Int = 0) =
+        post(host, frame(Proto.ENTER, 18) {
+            put(edge.ordinal.toByte())
+            putFloat(ratio)
+            putInt(session)
+            put(pointerSpeed.coerceIn(-7, 7).toByte())
+            putInt(mW)
+            putInt(mH)
+        }, 3)
 
     fun ack(host: InetAddress, session: Int, w: Int = 0, h: Int = 0) = post(host, frame(Proto.ACK, 12) { putInt(session); putInt(w); putInt(h) }, 2)
     fun leave(host: InetAddress) = post(host, frame(Proto.LEAVE, 0) {}, 2)

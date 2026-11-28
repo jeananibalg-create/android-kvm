@@ -102,6 +102,10 @@ class KvmService : Service() {
     @Volatile private var calibratedGain = 1.8f
     @Volatile private var hasCalibrated = false
     @Volatile private var parkedAxis = -1f
+    private var originalSlaveSpeed: Int? = null
+    private var syncedSpeed: Int? = null
+    private var moveScaleX = 1f
+    private var moveScaleY = 1f
     private var entry: Edge? = null
     private var masterAddr: InetAddress? = null
     private var lastSession = 0
@@ -173,6 +177,21 @@ class KvmService : Service() {
         wm = getSystemService(WindowManager::class.java)
         KvmState.armed = true
         measure()
+        if (masterW > 0 && masterH > 0 && spanW > 0f && spanH > 0f) {
+            moveScaleX = (spanW / masterW.toFloat()).coerceIn(0.4f, 2.5f)
+            moveScaleY = (spanH / masterH.toFloat()).coerceIn(0.4f, 2.5f)
+        } else {
+            moveScaleX = 1f
+            moveScaleY = 1f
+        }
+        if (syncedSpeed != masterSpeed) {
+            if (originalSlaveSpeed == null) {
+                originalSlaveSpeed = runCatching { p.pointerSpeed }.getOrNull()
+            }
+            runCatching { p.setPointerSpeed(masterSpeed) }
+            syncedSpeed = masterSpeed
+            KvmState.log("aceleração sincronizada: pointer_speed=$masterSpeed (escala ${"%.2f".format(moveScaleX)}x / ${"%.2f".format(moveScaleY)}y)")
+        }
         KvmState.log("serviço iniciado como ${if (isMaster) "MESTRE" else "ESCRAVO"} · IP ${Net.localIp()} · tela ${screenW}x${screenH} (span ${spanW.toInt()}x${spanH.toInt()})")
         startInForeground()
         acquireLocks()
@@ -246,6 +265,7 @@ class KvmService : Service() {
         KvmState.running.value = false
         if (isMaster) abortRemote("Serviço parado") else deactivate()
         runCatching { priv?.stopRemote() }
+        originalSlaveSpeed?.let { orig -> runCatching { priv?.setPointerSpeed(orig) } }
         runCatching { priv?.mouseDestroy() }
         ui.cancel()
         bg.cancel()
@@ -367,7 +387,15 @@ class KvmService : Service() {
         val type = b.get()
         when (type) {
             Proto.REPORT -> if (!isMaster && active) onReport(b)
-            Proto.ENTER -> if (!isMaster) onEnter(from, Edge.entries[b.get().toInt()], b.getFloat(), b.getInt())
+            Proto.ENTER -> if (!isMaster) {
+                val edge = Edge.entries[b.get().toInt()]
+                val ratio = b.getFloat()
+                val session = b.getInt()
+                val speed = if (b.remaining() >= 1) b.get().toInt() else 0
+                val mW = if (b.remaining() >= 8) b.getInt() else 0
+                val mH = if (b.remaining() >= 4) b.getInt() else 0
+                onEnter(from, edge, ratio, session, speed, mW, mH)
+            }
             Proto.LEAVE -> if (!isMaster) deactivate()
             Proto.ACK -> if (isMaster) {
                 val sess = b.getInt()
@@ -487,7 +515,8 @@ class KvmService : Service() {
         remotePeer = peer
         remoteActive = false
         pendingSession = SystemClock.elapsedRealtime().toInt() or 1
-        Net.enter(peer.host, edge, ratio, pendingSession)
+        val mSpeed = runCatching { priv?.pointerSpeed ?: 0 }.getOrDefault(0)
+        Net.enter(peer.host, edge, ratio, pendingSession, mSpeed, screenW, screenH)
         KvmState.log("ENTER enviado a ${peer.host.hostAddress} (sessão $pendingSession)")
         // Se o escravo não confirmar, o mouse nunca é preso.
         val session = pendingSession
@@ -568,7 +597,7 @@ class KvmService : Service() {
 
     // ------------------------------------------------------------------ ESCRAVO
 
-    private fun onEnter(from: InetAddress, masterEdge: Edge, ratio: Float, session: Int) {
+    private fun onEnter(from: InetAddress, masterEdge: Edge, ratio: Float, session: Int, masterSpeed: Int = 0, masterW: Int = 0, masterH: Int = 0) {
         if (session == lastSession) {
             Net.ack(from, session, spanW.toInt(), spanH.toInt())
             return
@@ -772,9 +801,10 @@ class KvmService : Service() {
         if (placing) return
         if (reportsInSession++ == 0) KvmState.log("primeiro movimento recebido (dx=$dx, dy=$dy)")
 
-        // Estimativa da posição (o Android aplica aceleração, então é aproximada)
-        val nx = px + dx
-        val ny = py + dy
+        val sdx = if (dx != 0) (dx * moveScaleX).toInt().let { if (it == 0) (if (dx > 0) 1 else -1) else it } else 0
+        val sdy = if (dy != 0) (dy * moveScaleY).toInt().let { if (it == 0) (if (dy > 0) 1 else -1) else it } else 0
+        val nx = px + sdx
+        val ny = py + sdy
         val beyond = when (e) {
             Edge.LEFT -> -nx
             Edge.RIGHT -> nx - spanW
@@ -789,7 +819,7 @@ class KvmService : Service() {
         px = nx.coerceIn(0f, spanW)
         py = ny.coerceIn(0f, spanH)
         try {
-            priv?.mouseReport(buttons, dx, dy, wheel, pan)
+            priv?.mouseReport(buttons, sdx, sdy, wheel, pan)
         } catch (_: Throwable) {
         }
     }
