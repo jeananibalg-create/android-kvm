@@ -13,10 +13,6 @@ import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Point
 import android.hardware.display.DisplayManager
@@ -57,6 +53,7 @@ class KvmService : Service() {
         const val ACTION_ABORT = "com.kvm.mouse.ABORT"
         private const val CHANNEL = "kvm"
         private const val EXIT_PUSH = 16f
+        private const val IDLE_HIDE_MS = 3500L
 
         @Volatile private var instance: KvmService? = null
 
@@ -71,74 +68,6 @@ class KvmService : Service() {
         }
 
         fun testEnter(edge: Edge): Boolean = instance?.simulateEnter(edge) ?: false
-    }
-
-    /** Seta no estilo Samsung One UI / Material com cantos arredondados via curvas Bézier nativas. */
-    private class CursorView(context: Context) : View(context) {
-        private val d = context.resources.displayMetrics.density
-        @Volatile var activeCursor = false
-
-        private val arrow = Path().apply {
-            // Ponta superior arredondada (hotspot exato em 0,0)
-            moveTo(0.25f * d, 1.8f * d)
-            quadTo(0.2f * d, 0.2f * d, 1.55f * d, 1.15f * d)
-            // Asa direita arredondada
-            lineTo(12.2f * d, 11.4f * d)
-            quadTo(13.6f * d, 12.75f * d, 11.7f * d, 13.05f * d)
-            // Recorte interno direito
-            lineTo(8.3f * d, 13.45f * d)
-            quadTo(7.25f * d, 13.55f * d, 7.75f * d, 14.5f * d)
-            // Cauda inferior direita arredondada
-            lineTo(10.0f * d, 18.85f * d)
-            quadTo(10.65f * d, 20.1f * d, 9.35f * d, 20.65f * d)
-            // Cauda inferior esquerda arredondada
-            lineTo(8.35f * d, 21.05f * d)
-            quadTo(7.15f * d, 21.55f * d, 6.6f * d, 20.35f * d)
-            // Recorte interno esquerdo
-            lineTo(4.85f * d, 15.8f * d)
-            quadTo(4.35f * d, 14.65f * d, 3.4f * d, 15.5f * d)
-            // Asa inferior esquerda arredondada
-            lineTo(1.4f * d, 17.3f * d)
-            quadTo(0.2f * d, 18.4f * d, 0.25f * d, 16.75f * d)
-            close()
-        }
-
-        private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(80, 0, 0, 0)
-            style = Paint.Style.FILL
-        }
-
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.FILL
-        }
-
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(28, 28, 30)
-            style = Paint.Style.STROKE
-            strokeWidth = 1.4f * d
-            strokeJoin = Paint.Join.ROUND
-            strokeCap = Paint.Cap.ROUND
-        }
-
-        override fun onWindowVisibilityChanged(visibility: Int) {
-            super.onWindowVisibilityChanged(visibility)
-            if (visibility == VISIBLE && activeCursor) {
-                invalidate()
-            }
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            if (!activeCursor) return
-
-            canvas.save()
-            canvas.translate(1.1f * d, 1.6f * d)
-            canvas.drawPath(arrow, shadowPaint)
-            canvas.restore()
-
-            canvas.drawPath(arrow, fillPaint)
-            canvas.drawPath(arrow, strokePaint)
-        }
     }
 
     private val isMaster = KvmState.isMaster.value
@@ -177,14 +106,19 @@ class KvmService : Service() {
 
     // ---- Escravo ----
     @Volatile private var active = false
+    @Volatile private var cursorVisible = false
+    @Volatile private var lastSlaveInputMs = 0L
+    @Volatile private var slaveButtons = 0
     @Volatile private var enteredAtMs = 0L
-    @Volatile private var lastMasterRxMs = 0L
-    @Volatile private var cursorView: CursorView? = null
-    private var cursorLp: WindowManager.LayoutParams? = null
-    private val cursorDirty = AtomicBoolean(false)
-    @Volatile private var targetCursorX = 0f
-    @Volatile private var targetCursorY = 0f
-    @Volatile private var targetCursorVisible = false
+    @Volatile private var usingSystemCursor = false
+
+    @Volatile private var fallbackCursorView: OneUiPointerView? = null
+    private var fallbackCursorLp: WindowManager.LayoutParams? = null
+    private val fallbackDirty = AtomicBoolean(false)
+    @Volatile private var fallbackTargetX = 0f
+    @Volatile private var fallbackTargetY = 0f
+    @Volatile private var fallbackTargetVisible = false
+
     private var entry: Edge? = null
     private var masterAddr: InetAddress? = null
     private var lastSession = 0
@@ -202,7 +136,7 @@ class KvmService : Service() {
     // ---- Shizuku ----
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
-            .daemon(false).processNameSuffix("kvm").debuggable(false).version(512)
+            .daemon(false).processNameSuffix("kvm").debuggable(false).version(513)
     }
 
     private val connection = object : ServiceConnection {
@@ -214,6 +148,7 @@ class KvmService : Service() {
 
         override fun onServiceDisconnected(name: ComponentName?) {
             priv = null
+            usingSystemCursor = false
             KvmState.shizuku.value = false
             if (isMaster) abortRemote("Shizuku desconectou") else deactivate()
         }
@@ -274,14 +209,22 @@ class KvmService : Service() {
                 }
             }
         } else {
-            createCursorOverlay()
+            createFallbackOverlay()
             bg.launch {
+                var lastMaintenanceMs = 0L
                 while (isActive) {
-                    measure()
-                    Net.hello(Build.MODEL, screenW, screenH)
-                    val m = masterAddr
-                    if (active && m != null) Net.ping(m)
-                    delay(2000)
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastMaintenanceMs >= 2000L) {
+                        lastMaintenanceMs = now
+                        measure()
+                        Net.hello(Build.MODEL, screenW, screenH)
+                        val m = masterAddr
+                        if (active && m != null) Net.ping(m)
+                    }
+                    if (active && cursorVisible && slaveButtons == 0 && (now - lastSlaveInputMs >= IDLE_HIDE_MS)) {
+                        hideCursorOnly()
+                    }
+                    delay(400)
                 }
             }
         }
@@ -317,9 +260,9 @@ class KvmService : Service() {
         Net.close()
         strips.forEach { runCatching { wm.removeViewImmediate(it) } }
         strips.clear()
-        cursorView?.let { runCatching { wm.removeViewImmediate(it) } }
-        cursorView = null
-        cursorLp = null
+        fallbackCursorView?.let { runCatching { wm.removeViewImmediate(it) } }
+        fallbackCursorView = null
+        fallbackCursorLp = null
         runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener) }
         runCatching { cpuLock?.release() }
         runCatching { wifiLock?.release() }
@@ -409,7 +352,7 @@ class KvmService : Service() {
     private fun onDisplaysChanged() {
         if (measure()) {
             if (isMaster) rebuildStrips()
-            else if (active) showCursor(px.coerceIn(0f, spanW), py.coerceIn(0f, spanH))
+            else if (active && cursorVisible) showCursor(px.coerceIn(0f, spanW), py.coerceIn(0f, spanH))
         }
     }
 
@@ -432,10 +375,7 @@ class KvmService : Service() {
     private fun onPacket(b: ByteBuffer, from: InetAddress) {
         val type = b.get()
         when (type) {
-            Proto.REPORT -> if (!isMaster && active) {
-                lastMasterRxMs = SystemClock.elapsedRealtime()
-                onReport(b)
-            }
+            Proto.REPORT -> if (!isMaster && active) onReport(b)
             Proto.ENTER -> if (!isMaster) {
                 val edge = Edge.entries[b.get().toInt()]
                 val ratio = b.getFloat()
@@ -643,24 +583,23 @@ class KvmService : Service() {
 
     // ------------------------------------------------------------------ ESCRAVO
 
-    private fun createCursorOverlay(): CursorView? {
-        cursorView?.let { existing ->
-            if (existing.isAttachedToWindow && cursorLp != null) return existing
+    private fun createFallbackOverlay(): OneUiPointerView? {
+        fallbackCursorView?.let { existing ->
+            if (existing.isAttachedToWindow && fallbackCursorLp != null) return existing
             runCatching { wm.removeViewImmediate(existing) }
-            cursorView = null
-            cursorLp = null
+            fallbackCursorView = null
+            fallbackCursorLp = null
         }
         if (!Settings.canDrawOverlays(this)) return null
         return try {
             val d = resources.displayMetrics.density
-            val w = (24f * d).toInt().coerceAtLeast(24)
-            val h = (30f * d).toInt().coerceAtLeast(30)
-            val v = CursorView(this).apply {
+            val size = (36f * d).toInt().coerceAtLeast(36)
+            val v = OneUiPointerView(this).apply {
                 visibility = View.GONE
             }
             val lp = WindowManager.LayoutParams(
-                w,
-                h,
+                size,
+                size,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -675,34 +614,34 @@ class KvmService : Service() {
                 fitInsetsTypes = 0
             }
             wm.addView(v, lp)
-            cursorView = v
-            cursorLp = lp
+            fallbackCursorView = v
+            fallbackCursorLp = lp
             v
         } catch (t: Throwable) {
-            KvmState.log("ERRO ao criar cursor visual: ${t.message}")
+            KvmState.log("ERRO ao criar cursor fallback: ${t.message}")
             null
         }
     }
 
-    private fun syncCursor(x: Float, y: Float, show: Boolean) {
-        targetCursorX = x
-        targetCursorY = y
-        targetCursorVisible = show
+    private fun syncFallbackCursor(x: Float, y: Float, show: Boolean) {
+        fallbackTargetX = x
+        fallbackTargetY = y
+        fallbackTargetVisible = show
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            cursorDirty.set(false)
-            applyCursorState()
-        } else if (cursorDirty.compareAndSet(false, true)) {
+            fallbackDirty.set(false)
+            applyFallbackCursorState()
+        } else if (fallbackDirty.compareAndSet(false, true)) {
             mainHandler.post {
-                cursorDirty.set(false)
-                applyCursorState()
+                fallbackDirty.set(false)
+                applyFallbackCursorState()
             }
         }
     }
 
-    private fun applyCursorState() {
-        val show = targetCursorVisible && active
+    private fun applyFallbackCursorState() {
+        val show = fallbackTargetVisible && active && cursorVisible && !usingSystemCursor
         if (!show) {
-            val v = cursorView ?: return
+            val v = fallbackCursorView ?: return
             v.activeCursor = false
             if (v.visibility != View.GONE) {
                 v.visibility = View.GONE
@@ -710,10 +649,10 @@ class KvmService : Service() {
             return
         }
         if (!Settings.canDrawOverlays(this)) return
-        val v = createCursorOverlay() ?: return
-        val lp = cursorLp ?: return
-        val nx = targetCursorX.toInt()
-        val ny = targetCursorY.toInt()
+        val v = createFallbackOverlay() ?: return
+        val lp = fallbackCursorLp ?: return
+        val nx = fallbackTargetX.toInt() - v.hotspotPad
+        val ny = fallbackTargetY.toInt() - v.hotspotPad
         val wasHidden = !v.activeCursor || v.visibility != View.VISIBLE
         v.activeCursor = true
         if (v.visibility != View.VISIBLE) {
@@ -729,11 +668,23 @@ class KvmService : Service() {
         }
     }
 
-    private fun showCursor(x: Float, y: Float) = syncCursor(x, y, true)
+    private fun showCursor(x: Float, y: Float) {
+        cursorVisible = true
+        val sysOk = runCatching { priv?.syncCursor(x, y, true, activeDisplayId) ?: false }.getOrDefault(false)
+        usingSystemCursor = sysOk
+        if (sysOk) {
+            syncFallbackCursor(0f, 0f, false)
+        } else {
+            syncFallbackCursor(x, y, true)
+        }
+    }
 
-    private fun moveCursor(x: Float, y: Float) = syncCursor(x, y, true)
-
-    private fun hideCursor() = syncCursor(0f, 0f, false)
+    private fun hideCursorOnly() {
+        if (!cursorVisible) return
+        cursorVisible = false
+        runCatching { priv?.syncCursor(px, py, false, activeDisplayId) }
+        syncFallbackCursor(0f, 0f, false)
+    }
 
     private fun onEnter(
         from: InetAddress,
@@ -744,7 +695,6 @@ class KvmService : Service() {
         masterW: Int = 0,
         masterH: Int = 0
     ) {
-        lastMasterRxMs = SystemClock.elapsedRealtime()
         if (session == lastSession) {
             Net.ack(from, session, screenW, screenH)
             return
@@ -784,8 +734,11 @@ class KvmService : Service() {
         px = startX
         py = startY
         push = 0f
+        slaveButtons = 0
         reportsInSession = 0
-        enteredAtMs = SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
+        enteredAtMs = now
+        lastSlaveInputMs = now
         active = true
 
         showCursor(px, py)
@@ -804,6 +757,8 @@ class KvmService : Service() {
         val wheel = b.get().toInt()
         val pan = b.get().toInt()
         val e = entry ?: return
+        lastSlaveInputMs = SystemClock.elapsedRealtime()
+        slaveButtons = buttons
         if (reportsInSession++ == 0) KvmState.log("primeiro movimento recebido (dx=$dx, dy=$dy)")
 
         val speedMult = (1f + syncedSpeed * 0.08f).coerceIn(0.5f, 1.8f)
@@ -825,7 +780,13 @@ class KvmService : Service() {
         }
         px = nx.coerceIn(0f, spanW)
         py = ny.coerceIn(0f, spanH)
-        moveCursor(px, py)
+
+        if (!cursorVisible) {
+            showCursor(px, py)
+        } else if (!usingSystemCursor) {
+            syncFallbackCursor(px, py, true)
+        }
+
         try {
             priv?.mouseMove(px, py, buttons, wheel, pan, activeDisplayId)
         } catch (_: Throwable) {
@@ -849,13 +810,15 @@ class KvmService : Service() {
     private fun deactivate() {
         if (!active) return
         active = false
+        cursorVisible = false
+        slaveButtons = 0
         val exitX = px
         val exitY = py
         entry = null
         px = 0f
         py = 0f
         push = 0f
-        hideCursor()
+        syncFallbackCursor(0f, 0f, false)
         try {
             priv?.mouseExit(exitX, exitY, activeDisplayId)
         } catch (_: Throwable) {

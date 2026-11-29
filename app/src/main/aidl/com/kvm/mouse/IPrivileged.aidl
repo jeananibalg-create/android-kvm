@@ -9,6 +9,7 @@ interface IPrivileged {
     oneway void mouseExit(float x, float y, int displayId) = 5;
     String diagnose() = 6;
     int getPointerSpeed() = 7;
+    boolean syncCursor(float x, float y, boolean visible, int displayId) = 8;
 
     void destroy() = 16777114;
 }
