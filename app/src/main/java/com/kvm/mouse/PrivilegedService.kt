@@ -1,6 +1,5 @@
 package com.kvm.mouse
 
-import android.content.ComponentName
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -219,51 +218,8 @@ class PrivilegedService : IPrivileged.Stub() {
         }
     }
 
-    override fun ensureAccessibilityOverlay(pkgName: String, className: String): String {
-        return try {
-            val full = "$pkgName/$className"
-            val short = "$pkgName/.${className.substringAfterLast('.')}"
-            val cur = exec("/system/bin/settings", "get", "secure", "enabled_accessibility_services").trim()
-            val list = if (cur.isEmpty() || cur == "null") {
-                mutableListOf()
-            } else {
-                cur.split(':').filter { it.isNotBlank() }.toMutableList()
-            }
-            val already = list.any {
-                val cn = ComponentName.unflattenFromString(it)
-                (cn != null && cn.packageName == pkgName && cn.className == className) || it == full || it == short
-            }
-            if (!already) {
-                list.add(full)
-                exec("/system/bin/settings", "put", "secure", "enabled_accessibility_services", list.joinToString(":"))
-            }
-            exec("/system/bin/settings", "put", "secure", "accessibility_enabled", "1")
-            val verify = exec("/system/bin/settings", "get", "secure", "enabled_accessibility_services").trim()
-            if (verify.contains(pkgName)) "OK" else "FALHA_SETTINGS ($verify)"
-        } catch (t: Throwable) {
-            "ERRO (${t.javaClass.simpleName}: ${t.message})"
-        }
-    }
-
-    override fun disableAccessibilityOverlay(pkgName: String, className: String) {
-        try {
-            val full = "$pkgName/$className"
-            val short = "$pkgName/.${className.substringAfterLast('.')}"
-            val cur = exec("/system/bin/settings", "get", "secure", "enabled_accessibility_services").trim()
-            if (cur.isEmpty() || cur == "null") return
-            val filtered = cur.split(':').filter { entry ->
-                if (entry.isBlank()) return@filter false
-                val cn = ComponentName.unflattenFromString(entry)
-                val match = (cn != null && cn.packageName == pkgName && cn.className == className) || entry == full || entry == short
-                !match
-            }
-            exec("/system/bin/settings", "put", "secure", "enabled_accessibility_services", filtered.joinToString(":"))
-        } catch (_: Throwable) {
-        }
-    }
-
     // =====================================================================
-    // OVERLAY SECUNDÁRIO DO SHELL (fallback se AccessibilityService ainda não conectou)
+    // OVERLAY DO SHELL (uid=2000 possui HIDE_NON_SYSTEM_OVERLAY_WINDOWS)
     // =====================================================================
 
     private val cursorThread = HandlerThread("kvm-sys-cursor").apply { start() }
@@ -276,7 +232,7 @@ class PrivilegedService : IPrivileged.Stub() {
     @Volatile private var sysOverlayFailed = false
     @Volatile private var sysOverlayReady = false
     @Volatile private var sysOverlayType = 0
-    @Volatile private var sysOverlayError: String? = null
+    @Volatile private var sysOverlayStatus = "AGUARDANDO"
 
     private var sysWm: WindowManager? = null
     private var sysView: OneUiPointerView? = null
@@ -285,8 +241,8 @@ class PrivilegedService : IPrivileged.Stub() {
 
     private fun obtainShellBaseContext(): Context {
         val atClass = Class.forName("android.app.ActivityThread")
-        val at = runCatching { atClass.getMethod("currentActivityThread").invoke(null) }.getOrNull()
-            ?: atClass.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+        val current = runCatching { atClass.getMethod("currentActivityThread").invoke(null) }.getOrNull()
+        val at = current ?: atClass.getMethod("systemMain").invoke(null)
         val sysCtx = atClass.getMethod("getSystemContext").invoke(at) as Context
         return sysCtx.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY)
     }
@@ -302,7 +258,8 @@ class PrivilegedService : IPrivileged.Stub() {
         val baseShellCtx = try {
             obtainShellBaseContext()
         } catch (t: Throwable) {
-            sysOverlayError = "contexto shell: ${t.javaClass.simpleName}: ${t.message}"
+            val root = t.cause ?: t
+            sysOverlayStatus = "ERR:contexto_shell(${root.javaClass.simpleName}:${root.message})"
             sysOverlayFailed = true
             return false
         }
@@ -316,7 +273,14 @@ class PrivilegedService : IPrivileged.Stub() {
 
         val d = dispCtx.resources.displayMetrics.density
         val size = (36f * d).toInt().coerceAtLeast(36)
-        val candidateTypes = intArrayOf(2015, 2018, 2026, 2027, 2006)
+        // 2038 = TYPE_APPLICATION_OVERLAY (camada 22, acima da cortina de notificações camada 17;
+        // com.android.shell possui HIDE_NON_SYSTEM_OVERLAY_WINDOWS e não é ocultado pela One UI)
+        val candidateTypes = intArrayOf(
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            2005,
+            2015,
+            2006
+        )
         var lastErr: Throwable? = null
 
         for (winType in candidateTypes) {
@@ -354,14 +318,14 @@ class PrivilegedService : IPrivileged.Stub() {
                 sysLp = lp
                 sysAttachedDisplayId = displayId
                 sysOverlayType = winType
-                sysOverlayError = null
+                sysOverlayStatus = "OK:SHELL_OVERLAY($winType)"
                 sysOverlayReady = true
                 return true
             } catch (t: Throwable) {
-                lastErr = t
+                lastErr = t.cause ?: t
             }
         }
-        sysOverlayError = "addView: ${lastErr?.javaClass?.simpleName}: ${lastErr?.message}"
+        sysOverlayStatus = "ERR:addView(${lastErr?.javaClass?.simpleName}:${lastErr?.message})"
         sysOverlayFailed = true
         sysOverlayReady = false
         return false
@@ -429,8 +393,8 @@ class PrivilegedService : IPrivileged.Stub() {
         }
     }
 
-    override fun syncCursor(x: Float, y: Float, visible: Boolean, displayId: Int): Boolean {
-        if (sysOverlayFailed) return false
+    override fun syncCursor(x: Float, y: Float, visible: Boolean, displayId: Int): String {
+        if (sysOverlayFailed) return sysOverlayStatus
         sysTargetX = x
         sysTargetY = y
         sysTargetVisible = visible
@@ -442,11 +406,11 @@ class PrivilegedService : IPrivileged.Stub() {
                 applySystemCursorOnThread()
                 latch.countDown()
             }
-            runCatching { latch.await(150, TimeUnit.MILLISECONDS) }
-            return sysOverlayReady
+            runCatching { latch.await(200, TimeUnit.MILLISECONDS) }
+            return sysOverlayStatus
         }
         scheduleSystemCursor(x, y, visible, displayId)
-        return sysOverlayReady
+        return sysOverlayStatus
     }
 
     // =====================================================================
@@ -708,6 +672,7 @@ class PrivilegedService : IPrivileged.Stub() {
     }
 
     override fun mouseMove(x: Float, y: Float, buttons: Int, wheel: Int, pan: Int, displayId: Int) {
+        scheduleSystemCursor(x, y, true, displayId)
         synchronized(injectLock) {
             try {
                 val now = SystemClock.uptimeMillis()
@@ -760,6 +725,7 @@ class PrivilegedService : IPrivileged.Stub() {
     }
 
     override fun mouseExit(x: Float, y: Float, displayId: Int) {
+        scheduleSystemCursor(x, y, false, displayId)
         synchronized(injectLock) {
             try {
                 val now = SystemClock.uptimeMillis()
@@ -805,16 +771,7 @@ class PrivilegedService : IPrivileged.Stub() {
                 "FALHA (${t.message})"
             }
         )
-        sb.appendLine(
-            "camada acessibilidade (painel superior): " + if (KvmCursorAccessibilityService.isReady()) "ATIVA (TYPE_ACCESSIBILITY_OVERLAY)" else "INATIVA"
-        )
-        sb.appendLine(
-            "overlay shell secundário: " + when {
-                sysOverlayReady -> "ATIVO (tipo=$sysOverlayType)"
-                sysOverlayFailed -> "INDISPONÍVEL (${sysOverlayError ?: "erro"})"
-                else -> "AGUARDANDO"
-            }
-        )
+        sb.appendLine("overlay privilegiado (painel superior): $sysOverlayStatus")
         sb.appendLine("dispositivos de entrada (getevent -p):")
         try {
             val all = listInputNodes()

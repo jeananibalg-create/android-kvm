@@ -137,7 +137,7 @@ class KvmService : Service() {
     // ---- Shizuku ----
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
-            .daemon(false).processNameSuffix("kvm").debuggable(false).version(515)
+            .daemon(false).processNameSuffix("kvm").debuggable(false).version(516)
     }
 
     private val connection = object : ServiceConnection {
@@ -148,13 +148,16 @@ class KvmService : Service() {
             KvmState.log("Shizuku: serviço privilegiado conectado")
             if (!isMaster) {
                 bg.launch {
-                    val res = runCatching {
-                        p.ensureAccessibilityOverlay(packageName, KvmCursorAccessibilityService::class.java.name)
-                    }.getOrElse { "ERRO (${it.message})" }
-                    KvmState.log("ativando camada acima do painel superior: $res")
-                    delay(350)
-                    val layer = resolveCurrentLayerLabel(p)
-                    KvmState.log("camada visual pronta no escravo: $layer")
+                    val status = runCatching { p.syncCursor(0f, 0f, false, activeDisplayId) }
+                        .getOrElse { "ERR:ipc(${it.message})" }
+                    activeLayerName = if (status.startsWith("OK:")) {
+                        "SHELL_OVERLAY (acima do painel)"
+                    } else if (Settings.canDrawOverlays(this@KvmService)) {
+                        "APP_OVERLAY (atrás do painel)"
+                    } else {
+                        "SEM_PERMISSAO_OVERLAY"
+                    }
+                    KvmState.log("camada visual escravo: $activeLayerName · detalhe=$status")
                 }
             }
         }
@@ -223,12 +226,6 @@ class KvmService : Service() {
             }
         } else {
             createFallbackOverlay()
-            KvmCursorAccessibilityService.onWindowChangedCallback = { pkg, cls ->
-                if (active) {
-                    val shortCls = cls.substringAfterLast('.')
-                    KvmState.log("janela escrava mudou: $pkg/$shortCls · seta=${if (cursorVisible) "visível" else "oculta"} em (${px.toInt()},${py.toInt()}) · camada=$activeLayerName")
-                }
-            }
             bg.launch {
                 var lastMaintenanceMs = 0L
                 while (isActive) {
@@ -271,11 +268,7 @@ class KvmService : Service() {
             runCatching { unregisterReceiver(unlockReceiver) }
             abortRemote("Serviço parado")
         } else {
-            KvmCursorAccessibilityService.onWindowChangedCallback = null
             deactivate()
-            runCatching {
-                priv?.disableAccessibilityOverlay(packageName, KvmCursorAccessibilityService::class.java.name)
-            }
         }
         runCatching { priv?.stopRemote() }
         ui.cancel()
@@ -609,21 +602,6 @@ class KvmService : Service() {
 
     // ------------------------------------------------------------------ ESCRAVO
 
-    private fun resolveCurrentLayerLabel(p: IPrivileged?): String {
-        if (KvmCursorAccessibilityService.isReady()) {
-            return "ACCESSIBILITY_OVERLAY (acima do painel)"
-        }
-        val sysOk = runCatching { p?.syncCursor(px, py, false, activeDisplayId) ?: false }.getOrDefault(false)
-        if (sysOk) {
-            return "SHELL_SYSTEM_OVERLAY"
-        }
-        return if (Settings.canDrawOverlays(this)) {
-            "APP_OVERLAY (atrás do painel)"
-        } else {
-            "SEM_PERMISSAO_OVERLAY"
-        }
-    }
-
     private fun createFallbackOverlay(): OneUiPointerView? {
         fallbackCursorView?.let { existing ->
             if (existing.isAttachedToWindow && fallbackCursorLp != null) return existing
@@ -714,15 +692,13 @@ class KvmService : Service() {
         cursorVisible = true
         val prevLayer = activeLayerName
 
+        val shellStatus = runCatching { priv?.syncCursor(x, y, true, activeDisplayId) ?: "ERR:sem_priv" }
+            .getOrElse { "ERR:ipc(${it.message})" }
+
         val newLayer: String = when {
-            KvmCursorAccessibilityService.sync(x, y, true, activeDisplayId) -> {
-                runCatching { priv?.syncCursor(x, y, false, activeDisplayId) }
+            shellStatus.startsWith("OK:") -> {
                 syncFallbackCursor(0f, 0f, false)
-                "ACCESSIBILITY_OVERLAY (acima do painel)"
-            }
-            runCatching { priv?.syncCursor(x, y, true, activeDisplayId) ?: false }.getOrDefault(false) -> {
-                syncFallbackCursor(0f, 0f, false)
-                "SHELL_SYSTEM_OVERLAY"
+                "SHELL_OVERLAY (acima do painel)"
             }
             Settings.canDrawOverlays(this) -> {
                 syncFallbackCursor(x, y, true)
@@ -736,14 +712,13 @@ class KvmService : Service() {
 
         if (wasHidden || prevLayer != newLayer || reason.isNotEmpty()) {
             val tag = if (reason.isNotEmpty()) " ($reason)" else ""
-            KvmState.log("seta visível$tag: pos=(${x.toInt()},${y.toInt()}) display=$activeDisplayId camada=$newLayer")
+            KvmState.log("seta visível$tag: pos=(${x.toInt()},${y.toInt()}) display=$activeDisplayId camada=$newLayer · detalhe=$shellStatus")
         }
     }
 
     private fun hideCursorOnly(reason: String) {
         if (!cursorVisible) return
         cursorVisible = false
-        KvmCursorAccessibilityService.sync(px, py, false, activeDisplayId)
         runCatching { priv?.syncCursor(px, py, false, activeDisplayId) }
         syncFallbackCursor(0f, 0f, false)
         KvmState.log("seta oculta ($reason) em pos=(${px.toInt()},${py.toInt()})")
@@ -845,36 +820,19 @@ class KvmService : Service() {
         px = nx.coerceIn(0f, spanW)
         py = ny.coerceIn(0f, spanH)
 
-        val pkgNow = KvmCursorAccessibilityService.lastWindowPkg
         if (reportsInSession == 0) {
-            KvmState.log("1º movimento recebido (dx=$dx, dy=$dy) -> pos=(${px.toInt()},${py.toInt()}) · janela=${pkgNow.ifEmpty { "?" }} · camada=$activeLayerName")
+            KvmState.log("1º movimento recebido (dx=$dx, dy=$dy) -> pos=(${px.toInt()},${py.toInt()}) · display=$activeDisplayId · camada=$activeLayerName")
             lastMoveLogMs = now
         } else if (now - lastMoveLogMs >= 1500L) {
-            KvmState.log("movendo: pos=(${px.toInt()},${py.toInt()}) pacotes=${reportsInSession + 1} · janela=${pkgNow.ifEmpty { "?" }} · camada=$activeLayerName")
+            KvmState.log("movendo: pos=(${px.toInt()},${py.toInt()}) pacotes=${reportsInSession + 1} · display=$activeDisplayId · camada=$activeLayerName")
             lastMoveLogMs = now
         }
         reportsInSession++
 
         if (!cursorVisible) {
             showCursor(px, py, "retomada movimento")
-        } else {
-            when {
-                activeLayerName.startsWith("ACCESSIBILITY_OVERLAY") -> {
-                    if (!KvmCursorAccessibilityService.sync(px, py, true, activeDisplayId)) {
-                        showCursor(px, py, "troca de camada")
-                    }
-                }
-                activeLayerName == "SHELL_SYSTEM_OVERLAY" -> {
-                    runCatching { priv?.syncCursor(px, py, true, activeDisplayId) }
-                }
-                else -> {
-                    if (KvmCursorAccessibilityService.isReady()) {
-                        showCursor(px, py, "promovida para acessibilidade")
-                    } else {
-                        syncFallbackCursor(px, py, true)
-                    }
-                }
-            }
+        } else if (activeLayerName.startsWith("APP_OVERLAY")) {
+            syncFallbackCursor(px, py, true)
         }
 
         try {
@@ -908,7 +866,6 @@ class KvmService : Service() {
         px = 0f
         py = 0f
         push = 0f
-        KvmCursorAccessibilityService.sync(0f, 0f, false, activeDisplayId)
         runCatching { priv?.syncCursor(0f, 0f, false, activeDisplayId) }
         syncFallbackCursor(0f, 0f, false)
         try {
