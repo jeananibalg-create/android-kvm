@@ -9,6 +9,7 @@ import android.view.InputDevice
 import android.view.InputEvent
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.MotionEvent
 import java.io.File
 import java.io.FileDescriptor
 import java.net.DatagramPacket
@@ -32,24 +33,6 @@ private const val BTN_RIGHT = 0x111
 private const val BTN_MIDDLE = 0x112
 private const val BTN_SIDE = 0x113
 private const val BTN_EXTRA = 0x114
-
-private const val UHID_DESTROY = 1
-private const val UHID_OPEN = 4
-private const val UHID_CLOSE = 5
-private const val UHID_CREATE2 = 11
-private const val UHID_INPUT2 = 12
-private const val UHID_CREATE_SIZE = 4376
-private const val UHID_NAME = "Samsung Bluetooth Mouse KVM"
-
-private val HID_DESC: ByteArray = intArrayOf(
-    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
-    0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02,
-    0x95, 0x01, 0x75, 0x03, 0x81, 0x03,
-    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06,
-    0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
-    0x05, 0x0C, 0x0A, 0x38, 0x02, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
-    0xC0, 0xC0
-).map { it.toByte() }.toByteArray()
 
 private val NAME_RE = Regex("N: Name=\"(.*)\"")
 private val HANDLERS_RE = Regex("H: Handlers=(.*)")
@@ -108,13 +91,6 @@ private fun bitSet(mask: String?, bit: Int, wordBits: Int): Boolean {
     if (idx < 0) return false
     val w = words[idx].toULongOrNull(16) ?: return false
     return ((w shr (bit % wordBits)) and 1UL) == 1UL
-}
-
-private fun ByteBuffer.putFixed(s: String, len: Int) {
-    val start = position()
-    val bytes = s.toByteArray(Charsets.UTF_8)
-    put(bytes, 0, minOf(bytes.size, len - 1))
-    position(start + len)
 }
 
 private object Evdev {
@@ -201,7 +177,7 @@ class PrivilegedService : IPrivileged.Stub() {
         var opened = 0
         var grabbed = 0
         buttons = 0
-        for (path in mouseNodesCached()) {
+        for (path in findMouseNodes()) {
             val fd = try {
                 Os.open(path, OsConstants.O_RDONLY, 0)
             } catch (_: Throwable) {
@@ -230,29 +206,9 @@ class PrivilegedService : IPrivileged.Stub() {
         buttons = 0
     }
 
-    private var nodeCache: List<Pair<String, String>> = emptyList()
-    private var nodeCacheAt = 0L
-
-    private fun sysName(path: String): String? = runCatching {
-        File("/sys/class/input/${path.substringAfterLast('/')}/device/name").readText().trim()
-    }.getOrNull()
-
-    private fun mouseNodesCached(): List<String> {
-        val now = SystemClock.elapsedRealtime()
-        val c = nodeCache
-        if (c.isNotEmpty() && now - nodeCacheAt < 300_000L && c.all { sysName(it.first) == it.second }) {
-            return c.map { it.first }
-        }
-        val found = findMouseNodes()
-        val named = found.mapNotNull { path -> sysName(path)?.let { path to it } }
-        nodeCache = if (named.size == found.size) named else emptyList()
-        nodeCacheAt = now
-        return found
-    }
-
     private fun findMouseNodes(): List<String> {
         val nodes = runCatching { listInputNodes() }.getOrDefault(emptyList())
-            .filter { it.name != UHID_NAME && !it.name.contains("Multi Control") && 0 in it.rel && 1 in it.rel }
+            .filter { !it.name.contains("Multi Control") && 0 in it.rel && 1 in it.rel }
         if (nodes.isEmpty()) return findMouseNodesProc()
         val strict = nodes.filter { BTN_LEFT in it.key }
         return strict.ifEmpty { nodes }.map { it.path }
@@ -269,7 +225,7 @@ class PrivilegedService : IPrivileged.Stub() {
         val word = if (Process.is64Bit()) 64 else 32
         for (block in text.split("\n\n")) {
             val name = NAME_RE.find(block)?.groupValues?.get(1) ?: ""
-            if (name == UHID_NAME || name.contains("Multi Control")) continue
+            if (name.contains("Multi Control")) continue
             val handlers = HANDLERS_RE.find(block)?.groupValues?.get(1) ?: continue
             val event = EVENT_RE.find(handlers)?.groupValues?.get(1) ?: continue
             val rel = REL_RE.find(block)?.groupValues?.get(1)
@@ -296,7 +252,7 @@ class PrivilegedService : IPrivileged.Stub() {
         var changed = false
         try {
             while (sess.alive) {
-                if (Os.poll(pfd, 30) <= 0) continue
+                if (Os.poll(pfd, 100) <= 0) continue
                 val n = Os.read(fd, buf, 0, buf.size)
                 if (n <= 0) break
                 var off = 0
@@ -360,146 +316,143 @@ class PrivilegedService : IPrivileged.Stub() {
     }
 
     // =====================================================================
-    // ESCRAVO: mouse Bluetooth HID virtual no kernel (/dev/uhid)
+    // ESCRAVO: posicionamento direto em coordenadas (X, Y) com latência zero (v2.1)
     // =====================================================================
 
-    private class UhidDev(val fd: FileDescriptor) {
-        @Volatile var alive = true
-        @Volatile var ready = false
+    private val injectLock = Any()
+    private var prevButtons = 0
+    private var downTime = 0L
+
+    private fun mapButtons(b: Int): Int {
+        var out = 0
+        if ((b and 1) != 0) out = out or MotionEvent.BUTTON_PRIMARY
+        if ((b and 2) != 0) out = out or MotionEvent.BUTTON_SECONDARY
+        if ((b and 4) != 0) out = out or MotionEvent.BUTTON_TERTIARY
+        if ((b and 8) != 0) out = out or MotionEvent.BUTTON_BACK
+        if ((b and 16) != 0) out = out or MotionEvent.BUTTON_FORWARD
+        return out
     }
 
-    private val uhidLock = Any()
-    @Volatile private var uhid: UhidDev? = null
-
-    override fun mouseCreate(): Boolean = synchronized(uhidLock) {
-        if (uhid != null) return@synchronized true
-        var fd: FileDescriptor? = null
-        try {
-            fd = Os.open("/dev/uhid", OsConstants.O_RDWR, 0)
-            Os.write(fd, createEvent(), 0, UHID_CREATE_SIZE)
-            val dev = UhidDev(fd)
-            uhid = dev
-            thread(name = "kvm-uhid", isDaemon = true) { drain(dev) }
-            true
-        } catch (_: Throwable) {
-            fd?.let { runCatching { Os.close(it) } }
-            uhid = null
-            false
-        }
-    }
-
-    private fun createEvent(): ByteArray {
-        val b = ByteBuffer.allocate(UHID_CREATE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
-        b.putInt(UHID_CREATE2)
-        b.putFixed(UHID_NAME, 128)
-        b.putFixed("kvm/uhid", 64)
-        b.putFixed("kvm-uhid-0", 64)
-        b.putShort(HID_DESC.size.toShort())
-        b.putShort(0x05)
-        b.putInt(0x04E8)
-        b.putInt(0x7021)
-        b.putInt(0x0100)
-        b.putInt(0)
-        b.put(HID_DESC)
-        return b.array()
-    }
-
-    private fun drain(dev: UhidDev) {
-        val buf = ByteArray(4400)
-        val pfd = arrayOf(StructPollfd().also {
-            it.fd = dev.fd
-            it.events = OsConstants.POLLIN.toShort()
+    private fun sendMouseEvent(
+        downTs: Long,
+        eventTs: Long,
+        action: Int,
+        x: Float,
+        y: Float,
+        buttonState: Int,
+        actionButton: Int,
+        vScroll: Float,
+        hScroll: Float,
+        displayId: Int
+    ) {
+        val props = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_MOUSE
         })
-        try {
-            while (dev.alive) {
-                if (Os.poll(pfd, 100) <= 0) continue
-                val n = Os.read(dev.fd, buf, 0, buf.size)
-                if (n < 4) break
-                when ((buf[0].toInt() and 0xFF) or ((buf[1].toInt() and 0xFF) shl 8)) {
-                    UHID_OPEN -> dev.ready = true
-                    UHID_CLOSE -> dev.ready = false
-                }
+        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            this.x = x
+            this.y = y
+            pressure = if (buttonState != 0) 1f else 0f
+            size = 1f
+            if (vScroll != 0f) setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll)
+            if (hScroll != 0f) setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll)
+        })
+        val ev = MotionEvent.obtain(
+            downTs,
+            eventTs,
+            action,
+            1,
+            props,
+            coords,
+            0,
+            buttonState,
+            1f,
+            1f,
+            0,
+            0,
+            InputDevice.SOURCE_MOUSE,
+            0
+        )
+        if (actionButton != 0) {
+            runCatching {
+                MotionEvent::class.java.getMethod("setActionButton", Int::class.javaPrimitiveType)
+                    .invoke(ev, actionButton)
             }
-        } catch (_: Throwable) {
-        } finally {
-            runCatching { Os.close(dev.fd) }
+        }
+        if (displayId > 0) {
+            runCatching {
+                MotionEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+                    .invoke(ev, displayId)
+            }
+        }
+        inject(ev)
+        ev.recycle()
+    }
+
+    override fun mouseMove(x: Float, y: Float, buttons: Int, wheel: Int, pan: Int, displayId: Int) {
+        synchronized(injectLock) {
+            try {
+                val now = SystemClock.uptimeMillis()
+                val prev = prevButtons
+                val added = buttons and prev.inv()
+                val removed = prev and buttons.inv()
+                val mapped = mapButtons(buttons)
+
+                when {
+                    prev == 0 && buttons != 0 -> {
+                        downTime = now
+                        sendMouseEvent(now, now, MotionEvent.ACTION_HOVER_EXIT, x, y, 0, 0, 0f, 0f, displayId)
+                        sendMouseEvent(downTime, now, MotionEvent.ACTION_DOWN, x, y, mapped, 0, 0f, 0f, displayId)
+                        val ab = mapButtons(added)
+                        if (ab != 0) {
+                            sendMouseEvent(downTime, now, MotionEvent.ACTION_BUTTON_PRESS, x, y, mapped, ab, 0f, 0f, displayId)
+                        }
+                    }
+                    prev != 0 && buttons != 0 -> {
+                        if (added != 0) {
+                            sendMouseEvent(downTime, now, MotionEvent.ACTION_BUTTON_PRESS, x, y, mapped, mapButtons(added), 0f, 0f, displayId)
+                        }
+                        if (removed != 0) {
+                            sendMouseEvent(downTime, now, MotionEvent.ACTION_BUTTON_RELEASE, x, y, mapped, mapButtons(removed), 0f, 0f, displayId)
+                        }
+                        sendMouseEvent(downTime, now, MotionEvent.ACTION_MOVE, x, y, mapped, 0, 0f, 0f, displayId)
+                    }
+                    prev != 0 && buttons == 0 -> {
+                        val ab = mapButtons(removed)
+                        if (ab != 0) {
+                            sendMouseEvent(downTime, now, MotionEvent.ACTION_BUTTON_RELEASE, x, y, 0, ab, 0f, 0f, displayId)
+                        }
+                        sendMouseEvent(downTime, now, MotionEvent.ACTION_UP, x, y, 0, 0, 0f, 0f, displayId)
+                        sendMouseEvent(now, now, MotionEvent.ACTION_HOVER_ENTER, x, y, 0, 0, 0f, 0f, displayId)
+                        sendMouseEvent(now, now, MotionEvent.ACTION_HOVER_MOVE, x, y, 0, 0, 0f, 0f, displayId)
+                    }
+                    else -> {
+                        sendMouseEvent(now, now, MotionEvent.ACTION_HOVER_MOVE, x, y, 0, 0, 0f, 0f, displayId)
+                    }
+                }
+
+                if (wheel != 0 || pan != 0) {
+                    sendMouseEvent(now, now, MotionEvent.ACTION_SCROLL, x, y, mapped, 0, wheel.toFloat(), pan.toFloat(), displayId)
+                }
+
+                prevButtons = buttons
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    private fun waitReady(dev: UhidDev) {
-        var waited = 0
-        while (!dev.ready && dev.alive && waited < 1500) {
-            Thread.sleep(5)
-            waited += 5
+    override fun mouseExit(x: Float, y: Float, displayId: Int) {
+        synchronized(injectLock) {
+            try {
+                val now = SystemClock.uptimeMillis()
+                if (prevButtons != 0) {
+                    sendMouseEvent(downTime, now, MotionEvent.ACTION_CANCEL, x, y, 0, 0, 0f, 0f, displayId)
+                    prevButtons = 0
+                }
+                sendMouseEvent(now, now, MotionEvent.ACTION_HOVER_EXIT, x, y, 0, 0, 0f, 0f, displayId)
+            } catch (_: Throwable) {
+            }
         }
-        dev.ready = true
-    }
-
-    private fun writeReport(dev: UhidDev, buttons: Int, dx: Int, dy: Int, wheel: Int, pan: Int) {
-        val b = ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
-        b.putInt(UHID_INPUT2)
-        b.putShort(7)
-        b.put(buttons.toByte())
-        b.putShort(dx.toShort())
-        b.putShort(dy.toShort())
-        b.put(wheel.toByte())
-        b.put(pan.toByte())
-        try {
-            Os.write(dev.fd, b.array(), 0, 13)
-        } catch (_: Throwable) {
-        }
-    }
-
-    override fun mouseReport(buttons: Int, dx: Int, dy: Int, wheel: Int, pan: Int) {
-        val dev = uhid ?: return
-        waitReady(dev)
-        var rx = dx
-        var ry = dy
-        var w = wheel
-        var p = pan
-        do {
-            val sx = rx.coerceIn(-32767, 32767)
-            val sy = ry.coerceIn(-32767, 32767)
-            writeReport(dev, buttons, sx, sy, w, p)
-            rx -= sx
-            ry -= sy
-            w = 0
-            p = 0
-        } while (rx != 0 || ry != 0)
-    }
-
-    override fun mousePlace(slamX: Int, slamY: Int, moveX: Int, moveY: Int) {
-        val dev = uhid ?: return
-        waitReady(dev)
-        repeat(4) {
-            writeReport(dev, 0, slamX * 30000, slamY * 30000, 0, 0)
-            Thread.sleep(3)
-        }
-        var rx = moveX
-        var ry = moveY
-        while ((rx != 0 || ry != 0) && dev.alive) {
-            val sx = rx.coerceIn(-48, 48)
-            val sy = ry.coerceIn(-48, 48)
-            writeReport(dev, 0, sx, sy, 0, 0)
-            rx -= sx
-            ry -= sy
-            Thread.sleep(2)
-        }
-    }
-
-    override fun mouseDestroy() {
-        val dev = synchronized(uhidLock) {
-            val d = uhid
-            uhid = null
-            d
-        } ?: return
-        try {
-            val b = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-            b.putInt(UHID_DESTROY)
-            Os.write(dev.fd, b.array(), 0, 4)
-        } catch (_: Throwable) {
-        }
-        dev.alive = false
     }
 
     override fun getPointerSpeed(): Int {
@@ -510,25 +463,9 @@ class PrivilegedService : IPrivileged.Stub() {
         }
     }
 
-    override fun setPointerSpeed(speed: Int) {
-        try {
-            val clamped = speed.coerceIn(-7, 7)
-            exec("/system/bin/settings", "put", "system", "pointer_speed", clamped.toString())
-        } catch (_: Throwable) {
-        }
-    }
-
     override fun diagnose(): String {
         val sb = StringBuilder()
         sb.appendLine("uid=${Os.getuid()} android=${android.os.Build.VERSION.SDK_INT} 64bit=${Process.is64Bit()}")
-        sb.appendLine(
-            "/dev/uhid: " + try {
-                Os.close(Os.open("/dev/uhid", OsConstants.O_RDWR, 0))
-                "abre OK"
-            } catch (t: Throwable) {
-                "FALHA (${t.message})"
-            }
-        )
         val nodes = findMouseNodes()
         sb.appendLine("mouses: " + if (nodes.isEmpty()) "NENHUM encontrado" else nodes.joinToString())
         for (path in nodes) {
@@ -543,7 +480,7 @@ class PrivilegedService : IPrivileged.Stub() {
             }
         }
         sb.appendLine(
-            "injeção de teclas: " + try {
+            "injeção de eventos (XY direto): " + try {
                 resolveInjector()
                 "OK"
             } catch (t: Throwable) {

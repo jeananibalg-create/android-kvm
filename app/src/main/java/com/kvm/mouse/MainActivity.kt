@@ -78,7 +78,7 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(40), dp(20), dp(24))
         }
 
-        root.put(text("Android KVM 5.6", 24f), 0)
+        root.put(text("Android KVM 5.7", 24f), 0)
         ipText = text("", 14f, Color.rgb(102, 187, 106))
         root.put(ipText, 4)
         statusText = text("", 13f, Color.LTGRAY)
@@ -105,15 +105,14 @@ class MainActivity : Activity() {
         root.put(edgesBox, 16)
 
         slaveHint = text(
-            "Botão esquerdo, direito (menu/voltar), meio e roda funcionam nativamente: " +
-                "o escravo enxerga um mouse Bluetooth real e a seta some completamente ao retornar ao Mestre. " +
-                "Permita \"sobrepor apps\" também no escravo para a seta entrar na altura exata da saída.",
+            "Modo Escravo (Zero-Latency XY): a seta nasce exatamente na altura proporcional da saída do Mestre, " +
+                "some completamente ao retornar e mantém a tela do Mestre isolada enquanto estiver aqui.",
             12f, Color.GRAY
         )
         root.put(slaveHint, 16)
 
         root.put(button("1. Autorizar Shizuku (Mestre e Escravo)") { requestShizuku() }, 16)
-        btnOverlay = button("2. Permitir sobrepor apps (Mestre e Escravo)") {
+        btnOverlay = button("2. Permitir sobrepor apps (obrigatório no Mestre)") {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         }
         root.put(btnOverlay, 8)
@@ -129,7 +128,7 @@ class MainActivity : Activity() {
         btnToggle.setTextColor(Color.WHITE)
         root.put(btnToggle, 20)
 
-        root.put(button("Diagnóstico (Shizuku, mouse, uhid)") { runDiagnosis() }, 12)
+        root.put(button("Diagnóstico (Shizuku, mouse, injeção)") { runDiagnosis() }, 12)
         logText = text("", 11f, Color.GRAY).apply {
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
