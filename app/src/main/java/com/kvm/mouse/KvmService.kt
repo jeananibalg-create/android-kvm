@@ -202,7 +202,7 @@ class KvmService : Service() {
     // ---- Shizuku ----
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
-            .daemon(false).processNameSuffix("kvm").debuggable(false).version(511)
+            .daemon(false).processNameSuffix("kvm").debuggable(false).version(512)
     }
 
     private val connection = object : ServiceConnection {
@@ -280,12 +280,7 @@ class KvmService : Service() {
                     measure()
                     Net.hello(Build.MODEL, screenW, screenH)
                     val m = masterAddr
-                    if (active && m != null) {
-                        Net.ping(m)
-                        if (SystemClock.elapsedRealtime() - lastMasterRxMs > 6000L) {
-                            deactivate()
-                        }
-                    }
+                    if (active && m != null) Net.ping(m)
                     delay(2000)
                 }
             }
