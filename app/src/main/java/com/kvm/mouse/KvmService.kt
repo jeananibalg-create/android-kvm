@@ -14,7 +14,6 @@ import android.graphics.PixelFormat
 import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.net.wifi.WifiManager
-import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -45,15 +44,13 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 class KvmService : Service() {
 
     companion object {
         const val ACTION_ABORT = "com.kvm.mouse.ABORT"
         private const val CHANNEL = "kvm"
-        private const val EXIT_PUSH = 28f
-        private const val SLAM = 3000
+        private const val EXIT_PUSH = 24f
 
         @Volatile private var instance: KvmService? = null
 
@@ -91,7 +88,6 @@ class KvmService : Service() {
     @Volatile private var grabbed = false
     @Volatile private var pendingSession = 0
     @Volatile private var lastPing = 0L
-    @Volatile private var returnedAtMs = 0L
 
     // ---- Escravo ----
     @Volatile private var active = false
@@ -111,33 +107,18 @@ class KvmService : Service() {
     private var moveScaleX = 1f
     private var moveScaleY = 1f
 
-    // Retorno das faixas de borda: posição REAL da seta (mesmo mecanismo no Mestre e no Escravo)
-    private val fbLock = Object()
-    @Volatile private var fbSeq = 0
-    @Volatile private var fbX = -1f
-    @Volatile private var fbY = -1f
-    @Volatile private var fbInside = false
-    @Volatile private var fbHits = 0
-    @Volatile private var gainX = 1.6f
-    @Volatile private var gainY = 1.6f
-    @Volatile private var returning = false
-    @Volatile private var stripMode = false
-    @Volatile private var slaveStrip: View? = null
-    @Volatile private var slaveCover: View? = null
-    private val pendLock = Any()
-    private var pendDx = 0
-    private var pendDy = 0
-    private var pendWheel = 0
-    private var pendPan = 0
-    private var pendButtons = 0
-    private var lastButtons = 0
-    private var remX = 0f
-    private var remY = 0f
+    // Sonda temporária de entrada + faixa de saída visual na borda do escravo
+    @Volatile private var probeView: View? = null
+    @Volatile private var exitStripView: View? = null
+    @Volatile private var probeX = -1f
+    @Volatile private var probeY = -1f
+    @Volatile private var probeSeq = 0
+    private val probeWait = Object()
 
     // ---- Shizuku ----
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
-            .daemon(false).processNameSuffix("kvm").debuggable(false).version(55)
+            .daemon(false).processNameSuffix("kvm").debuggable(false).version(56)
     }
 
     private val connection = object : ServiceConnection {
@@ -242,7 +223,8 @@ class KvmService : Service() {
         runCatching { priv?.stopRemote() }
         originalSlaveSpeed?.let { orig -> runCatching { priv?.setPointerSpeed(orig) } }
         runCatching { priv?.mouseDestroy() }
-        hideSlaveStrip()
+        hideProbe()
+        hideExitStrip()
         ui.cancel()
         bg.cancel()
         Net.close()
@@ -397,155 +379,44 @@ class KvmService : Service() {
         }
     }
 
-    // ------------------------------------------------------------------ FAIXAS DE BORDA (posição real da seta)
-
-    private fun fbReset() {
-        synchronized(fbLock) {
-            fbInside = false
-            fbHits = 0
-            fbSeq++
-            fbLock.notifyAll()
-        }
-    }
-
-    private fun fbHit(x: Float, y: Float) {
-        synchronized(fbLock) {
-            fbX = x
-            fbY = y
-            fbInside = true
-            fbHits++
-            fbSeq++
-            fbLock.notifyAll()
-        }
-    }
-
-    private fun fbLeave() {
-        synchronized(fbLock) {
-            fbInside = false
-            fbSeq++
-            fbLock.notifyAll()
-        }
-    }
-
-    /** Espera até o próximo evento de hover da faixa (ou até estourar o tempo). */
-    private fun fbWait(afterSeq: Int, timeoutMs: Long): Boolean {
-        val deadline = SystemClock.uptimeMillis() + timeoutMs
-        synchronized(fbLock) {
-            while (fbSeq == afterSeq) {
-                val rem = deadline - SystemClock.uptimeMillis()
-                if (rem <= 0) return false
-                fbLock.wait(rem)
-            }
-            return true
-        }
-    }
-
-    private fun stripLayout(edge: Edge): WindowManager.LayoutParams {
-        val t = (8 * resources.displayMetrics.density).toInt().coerceAtLeast(8)
-        val horizontal = edge == Edge.LEFT || edge == Edge.RIGHT
-        return WindowManager.LayoutParams(
-            if (horizontal) t else screenW,
-            if (horizontal) screenH else t,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = when (edge) {
-                Edge.LEFT, Edge.TOP -> Gravity.TOP or Gravity.START
-                Edge.RIGHT -> Gravity.TOP or Gravity.END
-                Edge.BOTTOM -> Gravity.BOTTOM or Gravity.START
-            }
-            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            fitInsetsTypes = 0
-        }
-    }
-
-    /**
-     * Leva a seta até a borda `edge` e, só andando ao longo da borda, ajusta até `target` (px do eixo da borda).
-     * Funciona em malha fechada: cada passo é medido pela faixa de borda, então aceleração e escala do ponteiro
-     * não importam. Serve para o Escravo (entrada) e para o Mestre (retorno).
-     */
-    private fun placeAlongEdge(p: IPrivileged, edge: Edge, target: Float, label: String): Boolean {
-        val alongY = edge == Edge.LEFT || edge == Edge.RIGHT
-        val dirX = when (edge) { Edge.LEFT -> -1; Edge.RIGHT -> 1; else -> 0 }
-        val dirY = when (edge) { Edge.TOP -> -1; Edge.BOTTOM -> 1; else -> 0 }
-        val t0 = SystemClock.uptimeMillis()
-
-        // 1) encosta na borda repetindo o empurrão até a faixa enxergar a seta (o aparelho virtual pode demorar a abrir)
-        var slams = 0
-        while (!fbInside && SystemClock.uptimeMillis() - t0 < 1200L) {
-            slams++
-            val seq = fbSeq
-            p.mouseReport(0, dirX * SLAM, dirY * SLAM, 0, 0)
-            fbWait(seq, 40)
-        }
-        if (!fbInside) {
-            KvmState.log("posicionar ($label): a faixa de borda não viu a seta após $slams empurrões")
-            return false
-        }
-        val reachedMs = SystemClock.uptimeMillis() - t0
-
-        // 2) ajuste fino ao longo da borda (só um eixo se mexe, então a seta fica colada na borda)
-        var gain = if (alongY) gainY else gainX
-        var noFeedback = 0
-        var steps = 0
-        for (i in 0 until 10) {
-            val cur = if (alongY) fbY else fbX
-            val err = target - cur
-            if (abs(err) <= 2f) break
-            var send = (err / gain).roundToInt()
-            if (send == 0) send = if (err > 0f) 1 else -1
-            send = send.coerceIn(-1500, 1500)
-            steps++
-            val seq = fbSeq
-            if (alongY) p.mouseReport(0, 0, send, 0, 0) else p.mouseReport(0, send, 0, 0, 0)
-            if (!fbWait(seq, 150)) {
-                noFeedback++
-                if (noFeedback >= 4) break
-                continue
-            }
-            Thread.sleep(6)
-            val moved = (if (alongY) fbY else fbX) - cur
-            if (abs(moved) > 1.5f) gain = (moved / send).coerceIn(0.2f, 12f)
-        }
-        if (alongY) gainY = gain else gainX = gain
-        val finalPos = if (alongY) fbY else fbX
-        val ok = abs(target - finalPos) <= 5f
-        KvmState.log(
-            "posicionar ($label): alvo ${target.toInt()} atual ${finalPos.toInt()} · borda em ${reachedMs}ms, " +
-                "$steps ajustes, ${SystemClock.uptimeMillis() - t0}ms no total, ganho ${"%.2f".format(gain)}" +
-                if (ok) "" else " · IMPRECISO"
-        )
-        return ok
-    }
-
     // ------------------------------------------------------------------ MESTRE
 
     private fun rebuildStrips() {
         strips.forEach { runCatching { wm.removeViewImmediate(it) } }
         strips.clear()
+        val t = (3 * resources.displayMetrics.density).toInt().coerceAtLeast(3)
         val hidden = PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL)
         for ((edge, peer) in KvmState.edges.value) {
+            val horizontal = edge == Edge.LEFT || edge == Edge.RIGHT
             val v = View(this)
             v.pointerIcon = hidden
             v.setOnHoverListener { _, ev ->
                 when (ev.actionMasked) {
-                    MotionEvent.ACTION_HOVER_EXIT -> {
-                        fbLeave()
-                        if (!returning) KvmState.armed = true
-                    }
-                    MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
-                        fbHit(ev.rawX, ev.rawY)
-                        enterPeer(edge, peer, ev)
-                    }
+                    MotionEvent.ACTION_HOVER_EXIT -> KvmState.armed = true
+                    MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> enterPeer(edge, peer, ev)
                 }
                 false
             }
+            val lp = WindowManager.LayoutParams(
+                if (horizontal) t else screenW,
+                if (horizontal) screenH else t,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = when (edge) {
+                    Edge.LEFT, Edge.TOP -> Gravity.TOP or Gravity.START
+                    Edge.RIGHT -> Gravity.TOP or Gravity.END
+                    Edge.BOTTOM -> Gravity.BOTTOM or Gravity.START
+                }
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                fitInsetsTypes = 0
+            }
             try {
-                wm.addView(v, stripLayout(edge))
+                wm.addView(v, lp)
                 strips += v
                 KvmState.log("faixa de borda criada: ${edge.label} → ${peer.name}")
             } catch (t: Throwable) {
@@ -555,7 +426,7 @@ class KvmService : Service() {
     }
 
     private fun enterPeer(edge: Edge, peer: PeerDevice, ev: MotionEvent) {
-        if (!KvmState.armed || remotePeer != null || returning) return
+        if (!KvmState.armed || remotePeer != null) return
         if (priv == null) {
             KvmState.setStatus("Mestre: Shizuku não conectado")
             return
@@ -580,7 +451,6 @@ class KvmService : Service() {
         val peer = KvmState.edges.value[edge] ?: return false
         KvmState.armed = true
         remotePeer = null
-        returning = false
         KvmState.log("TESTE: simulando travessia pela borda ${edge.label}")
         startCrossing(edge, peer, 0.5f)
         return true
@@ -601,7 +471,7 @@ class KvmService : Service() {
         val session = pendingSession
         ui.launch {
             delay(1500)
-            if (pendingSession == session && remotePeer === peer && !remoteActive && !returning) {
+            if (pendingSession == session && remotePeer === peer && !remoteActive) {
                 abortRemote("Escravo não respondeu (sem ACK)")
             }
         }
@@ -615,7 +485,7 @@ class KvmService : Service() {
             }
         }
         val p = remotePeer ?: return
-        if (remoteActive || session != pendingSession || returning) return
+        if (remoteActive || session != pendingSession) return
         remoteActive = true
         lastPing = SystemClock.elapsedRealtime()
         KvmState.log("ACK recebido; pedindo a captura do mouse ao Shizuku")
@@ -640,70 +510,33 @@ class KvmService : Service() {
         }
     }
 
-    /**
-     * O escravo devolveu a seta. Ainda com o mouse físico preso (a seta do Mestre não anda sozinha), acorda a tela
-     * se preciso, coloca a seta do Mestre na MESMA altura em que saiu do escravo e só então libera o mouse.
-     */
+    /** O escravo devolveu a seta: libera o mouse físico e acorda a tela do Mestre somente no retorno. */
     private fun finishRemote(retRatio: Float = -1f) {
         val p = remotePeer ?: return
-        if (returning) return
-        returning = true
+        remotePeer = null
         remoteActive = false
-        bg.launch {
-            try {
-                returnToMaster(p, retRatio)
-            } catch (t: Throwable) {
-                KvmState.log("erro no retorno: ${t.message}")
-            } finally {
-                runCatching { priv?.mouseDestroy() }
-                runCatching { priv?.stopRemote() }
-                runCatching { priv?.wakeScreen() }
-                grabbed = false
-                remotePeer = null
-                returning = false
-                KvmState.armed = !fbInside
-                KvmState.setStatus("Seta de volta no Mestre")
-                ui.launch {
-                    delay(2500)
-                    if (remotePeer == null && !returning && !fbInside) KvmState.armed = true
-                }
-            }
+        grabbed = false
+        runCatching {
+            priv?.stopRemote()
+            priv?.wakeScreen()
         }
-    }
-
-    private fun returnToMaster(p: PeerDevice, retRatio: Float) {
-        val edge = KvmState.edges.value.entries.firstOrNull { it.value.host == p.host }?.key ?: Edge.LEFT
-        val pr = priv ?: return
-        if (retRatio !in 0f..1f) return
-        val horizontalEdge = edge == Edge.LEFT || edge == Edge.RIGHT
-        val max = if (horizontalEdge) screenH else screenW
-        val sMax = if (horizontalEdge) p.height else p.width
-        val axis = if (horizontalEdge) "Y" else "X"
-        val target = retRatio * max
-        val sOrig = if (sMax > 0) "${(retRatio * sMax).toInt()}/$sMax" else "razão ${"%.3f".format(retRatio)}"
-        KvmState.log("retorno ao Mestre: Escravo $axis=$sOrig -> Mestre(${screenW}x${screenH}) ${axis}_alvo=${target.toInt()}/$max")
-
-        // A faixa só enxerga a seta com a tela acesa. Só acorda agora, na volta.
-        val pm = getSystemService(PowerManager::class.java)
-        if (!pm.isInteractive) {
-            runCatching { pr.wakeScreen() }
-            val t = SystemClock.uptimeMillis()
-            while (!pm.isInteractive && SystemClock.uptimeMillis() - t < 800L) Thread.sleep(20)
-            Thread.sleep(400)
+        if (retRatio in 0f..1f) {
+            val edge = KvmState.edges.value.entries.firstOrNull { it.value.host == p.host }?.key
+            val horizontal = edge == Edge.LEFT || edge == Edge.RIGHT || edge == null
+            val mMax = if (horizontal) screenH else screenW
+            val sMax = if (horizontal) p.height else p.width
+            val axis = if (horizontal) "Y" else "X"
+            val mTarget = (retRatio * mMax).toInt()
+            val sOrig = if (sMax > 0) "${(retRatio * sMax).toInt()}/$sMax" else "razão ${"%.3f".format(retRatio)}"
+            KvmState.log("retorno ao Mestre: Escravo $axis=$sOrig -> Mestre(${screenW}x${screenH}) ${axis}_alvo=$mTarget/$mMax")
         }
-        val created = runCatching { pr.mouseCreate() }.getOrDefault(false)
-        if (!created) {
-            KvmState.log("retorno: /dev/uhid indisponível no Mestre; a seta volta onde saiu")
-            return
-        }
-        placeAlongEdge(pr, edge, target, "mestre")
+        KvmState.setStatus("Seta de volta no Mestre")
     }
 
     private fun abortRemote(reason: String) {
         val p = remotePeer ?: return
         remotePeer = null
         remoteActive = false
-        returning = false
         grabbed = false
         runCatching { priv?.stopRemote() }
         Net.leave(p.host)
@@ -723,11 +556,7 @@ class KvmService : Service() {
             Net.ret(from)
             return
         }
-        val e = masterEdge.opposite
-        // Cortina (esconde a seta) e faixa de borda já prontas ANTES de o mouse virtual existir
-        fbReset()
-        val hasStrip = showSlaveStrip(e)
-        // Garante dispositivo UHID limpo (sem posição residual de sessões antigas)
+        hideExitStrip()
         runCatching { p.mouseDestroy() }
         val created = try {
             p.mouseCreate()
@@ -735,7 +564,6 @@ class KvmService : Service() {
             false
         }
         if (!created) {
-            hideSlaveStrip()
             KvmState.setStatus("Escravo: /dev/uhid indisponível")
             Net.ret(from)
             return
@@ -760,90 +588,171 @@ class KvmService : Service() {
         lastSession = session
         masterAddr = from
         KvmState.log("mouse virtual criado; entrando pela borda ${masterEdge.opposite.label} (razão ${"%.2f".format(ratio)})")
+        val e = masterEdge.opposite
         entry = e
         push = 0f
         reportsInSession = 0
-        remX = 0f
-        remY = 0f
-        lastButtons = 0
-        stripMode = false
-        synchronized(pendLock) {
-            pendDx = 0; pendDy = 0; pendWheel = 0; pendPan = 0; pendButtons = 0
-            placing = true
-        }
+        placing = true
         active = true
         Net.ack(from, session, screenW, screenH)
         KvmState.setStatus("Seta do Mestre ativa")
 
         val (sx, sy, mx, my) = when (e) {
-            Edge.LEFT -> listOf(-1, -1, 0, (ratio * screenH / 2.2f).toInt())
-            Edge.RIGHT -> listOf(1, -1, 0, (ratio * screenH / 2.2f).toInt())
-            Edge.TOP -> listOf(-1, -1, (ratio * screenW / 2.2f).toInt(), 0)
-            Edge.BOTTOM -> listOf(-1, 1, (ratio * screenW / 2.2f).toInt(), 0)
+            Edge.LEFT -> listOf(-1, -1, 18, (ratio * screenH / 2.2f).toInt())
+            Edge.RIGHT -> listOf(1, -1, -18, (ratio * screenH / 2.2f).toInt())
+            Edge.TOP -> listOf(-1, -1, (ratio * screenW / 2.2f).toInt(), 18)
+            Edge.BOTTOM -> listOf(-1, 1, (ratio * screenW / 2.2f).toInt(), -18)
         }
         bg.launch {
             try {
-                placeSlave(p, e, ratio, sx, sy, mx, my, hasStrip)
+                placeCursor(p, e, ratio, sx, sy, mx, my)
             } catch (t: Throwable) {
                 KvmState.log("erro ao posicionar a seta: ${t.message}")
             } finally {
                 push = 0f
                 enteredAtMs = SystemClock.elapsedRealtime()
-                synchronized(pendLock) {
-                    placing = false
-                    val d = intArrayOf(pendDx, pendDy, pendWheel, pendPan)
-                    val b = pendButtons
-                    pendDx = 0; pendDy = 0; pendWheel = 0; pendPan = 0
-                    if (active && (d[0] != 0 || d[1] != 0 || d[2] != 0 || d[3] != 0 || b != lastButtons)) {
-                        applyMove(b, d[0], d[1], d[2], d[3])
-                    }
-                }
+                placing = false
+                if (active) showExitStrip(e)
             }
         }
     }
 
-    private fun placeSlave(p: IPrivileged, e: Edge, ratio: Float, sx: Int, sy: Int, mx: Int, my: Int, hasStrip: Boolean) {
-        val horizontalEdge = e == Edge.LEFT || e == Edge.RIGHT
-        val max = if (horizontalEdge) screenH else screenW
-        val target = ratio * max
-        if (hasStrip) {
-            placeAlongEdge(p, e, target, "escravo")
-        } else {
+    private fun placeCursor(p: IPrivileged, e: Edge, ratio: Float, sx: Int, sy: Int, mx: Int, my: Int) {
+        val horizontal = e == Edge.LEFT || e == Edge.RIGHT
+        val target = if (horizontal) ratio * screenH else ratio * screenW
+
+        if (!showProbe()) {
             KvmState.log("escravo sem permissão de sobrepor apps: altura aproximada")
-        }
-        stripMode = hasStrip && fbHits > 0
-        if (!stripMode) {
-            hideSlaveStrip()
-            KvmState.log("sem leitura da seta no escravo: usando posicionamento aproximado")
             p.mousePlace(sx, sy, mx, my)
-            px = if (e == Edge.LEFT) 0f else if (e == Edge.RIGHT) spanW else target.coerceIn(0f, spanW)
-            py = if (e == Edge.TOP) 0f else if (e == Edge.BOTTOM) spanH else target.coerceIn(0f, spanH)
+            px = if (e == Edge.LEFT) 24f else if (e == Edge.RIGHT) (spanW - 24f).coerceAtLeast(0f) else target.coerceIn(0f, spanW)
+            py = if (e == Edge.TOP) 24f else if (e == Edge.BOTTOM) (spanH - 24f).coerceAtLeast(0f) else target.coerceIn(0f, spanH)
+            return
         }
-        revealSlaveCursor()
+        try {
+            val inwardX = if (e == Edge.LEFT) 20 else if (e == Edge.RIGHT) -20 else 0
+            val inwardY = if (e == Edge.TOP) 20 else if (e == Edge.BOTTOM) -20 else 0
+            val seq0 = probeSeq
+            p.mouseReport(0, inwardX, inwardY, 0, 0)
+            if (!waitHover(seq0, 350)) {
+                KvmState.log("sem leitura inicial do ponteiro: altura aproximada")
+                p.mousePlace(sx, sy, mx, my)
+                px = if (e == Edge.LEFT) 24f else if (e == Edge.RIGHT) (spanW - 24f).coerceAtLeast(0f) else target.coerceIn(0f, spanW)
+                py = if (e == Edge.TOP) 24f else if (e == Edge.BOTTOM) (spanH - 24f).coerceAtLeast(0f) else target.coerceIn(0f, spanH)
+                return
+            }
+
+            // Encosta na borda de entrada e puxa ~22px para dentro para não acionar a faixa de saída na entrada
+            val slamX = if (e == Edge.LEFT) -1 else if (e == Edge.RIGHT) 1 else 0
+            val slamY = if (e == Edge.TOP) -1 else if (e == Edge.BOTTOM) 1 else 0
+            val nudgeX = if (e == Edge.LEFT) 18 else if (e == Edge.RIGHT) -18 else 0
+            val nudgeY = if (e == Edge.TOP) 18 else if (e == Edge.BOTTOM) -18 else 0
+            val seqSlam = probeSeq
+            p.mousePlace(slamX, slamY, nudgeX, nudgeY)
+            waitHover(seqSlam, 200)
+            Thread.sleep(20)
+
+            var gain = 1.4f
+            for (i in 0 until 8) {
+                val cur = if (horizontal) probeY else probeX
+                val err = target - cur
+                if (abs(err) <= 3f) break
+                val send = (err / gain).toInt().coerceIn(-600, 600)
+                if (send == 0) break
+                val seq = probeSeq
+                if (horizontal) p.mouseReport(0, 0, send, 0, 0) else p.mouseReport(0, send, 0, 0, 0)
+                waitHover(seq, 140)
+                Thread.sleep(20)
+                val moved = (if (horizontal) probeY else probeX) - cur
+                if (abs(moved) > 2f) gain = (moved / send).coerceIn(0.3f, 8f)
+            }
+
+            val finalX = probeX.coerceIn(0f, spanW)
+            val finalY = probeY.coerceIn(0f, spanH)
+            px = if (e == Edge.LEFT) 24f else if (e == Edge.RIGHT) (spanW - 24f).coerceAtLeast(0f) else finalX
+            py = if (e == Edge.TOP) 24f else if (e == Edge.BOTTOM) (spanH - 24f).coerceAtLeast(0f) else finalY
+            val atual = if (horizontal) finalY.toInt() else finalX.toInt()
+            KvmState.log("seta posicionada (${screenW}x${screenH}): alvo ${target.toInt()}, atual $atual")
+        } finally {
+            hideProbe()
+        }
     }
 
-    /** Posição final alcançada: tira a cortina e deixa a seta aparecer já no lugar certo. */
-    private fun revealSlaveCursor() {
-        val c = slaveCover
-        slaveCover = null
-        val st = slaveStrip
+    private fun showExitStrip(e: Edge) {
+        if (!Settings.canDrawOverlays(this)) return
         mainHandler.post {
-            if (c != null) runCatching { wm.removeViewImmediate(c) }
-            runCatching { st?.pointerIcon = null }
+            hideExitStripImmediate()
+            if (!active || placing) return@post
+            val horizontal = e == Edge.LEFT || e == Edge.RIGHT
+            val t = (2 * resources.displayMetrics.density).toInt().coerceAtLeast(2)
+            val v = View(this)
+            v.setOnHoverListener { _, ev ->
+                if (active && !placing && SystemClock.elapsedRealtime() - enteredAtMs > 180L) {
+                    if (ev.actionMasked == MotionEvent.ACTION_HOVER_ENTER || ev.actionMasked == MotionEvent.ACTION_HOVER_MOVE) {
+                        if (horizontal) py = ev.rawY.coerceIn(0f, spanH) else px = ev.rawX.coerceIn(0f, spanW)
+                        leaveToMaster()
+                    }
+                }
+                false
+            }
+            val lp = WindowManager.LayoutParams(
+                if (horizontal) t else screenW,
+                if (horizontal) screenH else t,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = when (e) {
+                    Edge.LEFT, Edge.TOP -> Gravity.TOP or Gravity.START
+                    Edge.RIGHT -> Gravity.TOP or Gravity.END
+                    Edge.BOTTOM -> Gravity.BOTTOM or Gravity.START
+                }
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                fitInsetsTypes = 0
+            }
+            try {
+                wm.addView(v, lp)
+                exitStripView = v
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    private fun showSlaveStrip(e: Edge): Boolean {
+    private fun hideExitStripImmediate() {
+        val v = exitStripView ?: return
+        exitStripView = null
+        runCatching { wm.removeViewImmediate(v) }
+    }
+
+    private fun hideExitStrip() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            hideExitStripImmediate()
+        } else {
+            mainHandler.post { hideExitStripImmediate() }
+        }
+    }
+
+    private fun showProbe(): Boolean {
         if (!Settings.canDrawOverlays(this)) return false
-        hideSlaveStrip()
+        probeX = -1f
+        probeY = -1f
         val latch = CountDownLatch(1)
         var ok = false
         mainHandler.post {
             try {
-                val hiddenIcon = PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL)
-                val cover = View(this)
-                cover.pointerIcon = hiddenIcon
-                val clp = WindowManager.LayoutParams(
+                val v = View(this)
+                v.setOnHoverListener { _, ev ->
+                    synchronized(probeWait) {
+                        probeX = ev.rawX
+                        probeY = ev.rawY
+                        probeSeq++
+                        probeWait.notifyAll()
+                    }
+                    false
+                }
+                val lp = WindowManager.LayoutParams(
                     screenW,
                     screenH,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -856,19 +765,8 @@ class KvmService : Service() {
                     layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                     fitInsetsTypes = 0
                 }
-                wm.addView(cover, clp)
-                slaveCover = cover
-                val v = View(this)
-                v.pointerIcon = hiddenIcon
-                v.setOnHoverListener { _, ev ->
-                    when (ev.actionMasked) {
-                        MotionEvent.ACTION_HOVER_EXIT -> fbLeave()
-                        MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> fbHit(ev.rawX, ev.rawY)
-                    }
-                    false
-                }
-                wm.addView(v, stripLayout(e))
-                slaveStrip = v
+                wm.addView(v, lp)
+                probeView = v
                 ok = true
             } catch (_: Throwable) {
             } finally {
@@ -879,15 +777,21 @@ class KvmService : Service() {
         return ok
     }
 
-    private fun hideSlaveStrip() {
-        val v = slaveStrip
-        val c = slaveCover
-        slaveStrip = null
-        slaveCover = null
-        if (v == null && c == null) return
-        mainHandler.post {
-            if (c != null) runCatching { wm.removeViewImmediate(c) }
-            if (v != null) runCatching { wm.removeViewImmediate(v) }
+    private fun hideProbe() {
+        val v = probeView ?: return
+        probeView = null
+        mainHandler.post { runCatching { wm.removeViewImmediate(v) } }
+    }
+
+    private fun waitHover(afterSeq: Int, timeoutMs: Long): Boolean {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        synchronized(probeWait) {
+            while (probeSeq == afterSeq && active) {
+                val rem = deadline - SystemClock.uptimeMillis()
+                if (rem <= 0) return false
+                probeWait.wait(rem)
+            }
+            return probeSeq != afterSeq
         }
     }
 
@@ -897,78 +801,30 @@ class KvmService : Service() {
         val dy = b.getShort().toInt()
         val wheel = b.get().toInt()
         val pan = b.get().toInt()
-        if (entry == null) return
-        // Durante o posicionamento nada se perde: o movimento fica acumulado e é aplicado logo depois.
-        synchronized(pendLock) {
-            if (placing) {
-                pendDx += dx
-                pendDy += dy
-                pendWheel += wheel
-                pendPan += pan
-                pendButtons = buttons
+        val e = entry ?: return
+        if (placing) return
+        if (reportsInSession++ == 0) KvmState.log("primeiro movimento recebido (dx=$dx, dy=$dy)")
+
+        val sdx = if (dx != 0) (dx * moveScaleX).toInt().let { if (it == 0) (if (dx > 0) 1 else -1) else it } else 0
+        val sdy = if (dy != 0) (dy * moveScaleY).toInt().let { if (it == 0) (if (dy > 0) 1 else -1) else it } else 0
+        val trackScale = 1.6f
+        val nx = px + sdx * trackScale
+        val ny = py + sdy * trackScale
+        val beyond = when (e) {
+            Edge.LEFT -> -nx
+            Edge.RIGHT -> nx - spanW
+            Edge.TOP -> -ny
+            Edge.BOTTOM -> ny - spanH
+        }
+        if (SystemClock.elapsedRealtime() - enteredAtMs > 180L) {
+            push = if (beyond > 0f) push + beyond else 0f
+            if (push >= EXIT_PUSH) {
+                leaveToMaster()
                 return
             }
         }
-        applyMove(buttons, dx, dy, wheel, pan)
-    }
-
-    @Synchronized
-    private fun applyMove(buttons: Int, dx: Int, dy: Int, wheel: Int, pan: Int) {
-        val e = entry ?: return
-        if (!active) return
-        if (reportsInSession++ == 0) KvmState.log("primeiro movimento recebido (dx=$dx, dy=$dy)")
-
-        // Escala proporcional SEM perder as frações (antes cada passo era truncado e a seta distorcia)
-        remX += dx * moveScaleX
-        remY += dy * moveScaleY
-        val sdx = remX.toInt()
-        val sdy = remY.toInt()
-        remX -= sdx
-        remY -= sdy
-
-        val now = SystemClock.elapsedRealtime()
-        if (stripMode) {
-            // A seta só sai quando está de fato na faixa da borda e o mouse continua empurrando para fora.
-            val outward = when (e) {
-                Edge.RIGHT -> dx * moveScaleX
-                Edge.LEFT -> -dx * moveScaleX
-                Edge.BOTTOM -> dy * moveScaleY
-                Edge.TOP -> -dy * moveScaleY
-            }
-            if (now - enteredAtMs > 120L) {
-                if (outward > 0f && fbInside) {
-                    push += outward
-                    if (push >= EXIT_PUSH) {
-                        leaveToMaster()
-                        return
-                    }
-                } else if (outward < 0f) {
-                    push = 0f
-                }
-            }
-        } else {
-            // Plano B (sem faixa de borda): estimativa por soma dos movimentos
-            val trackScale = 1.85f
-            val nx = px + sdx * trackScale
-            val ny = py + sdy * trackScale
-            val beyond = when (e) {
-                Edge.LEFT -> -nx
-                Edge.RIGHT -> nx - spanW
-                Edge.TOP -> -ny
-                Edge.BOTTOM -> ny - spanH
-            }
-            if (now - enteredAtMs > 120L) {
-                push = if (beyond > 0f) push + beyond else 0f
-                if (push >= 32f) {
-                    leaveToMaster()
-                    return
-                }
-            }
-            px = nx.coerceIn(0f, spanW)
-            py = ny.coerceIn(0f, spanH)
-        }
-        if (sdx == 0 && sdy == 0 && wheel == 0 && pan == 0 && buttons == lastButtons) return
-        lastButtons = buttons
+        px = nx.coerceIn(0f, spanW)
+        py = ny.coerceIn(0f, spanH)
         try {
             priv?.mouseReport(buttons, sdx, sdy, wheel, pan)
         } catch (_: Throwable) {
@@ -977,13 +833,13 @@ class KvmService : Service() {
 
     private fun leaveToMaster() {
         val m = masterAddr
-        val e = entry
+        val e = entry ?: return
         val horizontal = e == Edge.LEFT || e == Edge.RIGHT
-        val cur = if (stripMode && fbHits > 0) (if (horizontal) fbY else fbX) else (if (horizontal) py else px)
+        val cur = if (horizontal) py else px
         val max = if (horizontal) spanH else spanW
         val retRatio = if (max > 0f) (cur / max).coerceIn(0f, 1f) else -1f
         val axis = if (horizontal) "Y" else "X"
-        KvmState.log("saindo do Escravo(${screenW}x${screenH}): $axis=${cur.toInt()}/${max.toInt()} (razão ${"%.3f".format(retRatio)})${if (stripMode) " · medido" else " · estimado"}")
+        KvmState.log("saindo do Escravo(${screenW}x${screenH}): $axis=${cur.toInt()}/${max.toInt()} (razão ${"%.3f".format(retRatio)})")
         deactivate()
         if (m != null) Net.ret(m, retRatio)
     }
@@ -992,19 +848,13 @@ class KvmService : Service() {
     private fun deactivate() {
         if (!active) return
         active = false
+        placing = false
         entry = null
         px = 0f
         py = 0f
         push = 0f
-        remX = 0f
-        remY = 0f
-        lastButtons = 0
-        stripMode = false
-        synchronized(pendLock) {
-            placing = false
-            pendDx = 0; pendDy = 0; pendWheel = 0; pendPan = 0; pendButtons = 0
-        }
-        hideSlaveStrip()
+        hideExitStrip()
+        hideProbe()
         val p = priv
         try {
             p?.mouseReport(0, 0, 0, 0, 0)
