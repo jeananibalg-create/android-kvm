@@ -11,8 +11,8 @@ android {
         applicationId = "com.kvm.mouse"
         minSdk = 30
         targetSdk = 35
-        versionCode = 33
-        versionName = "5.14"
+        versionCode = 34
+        versionName = "5.15"
     }
 
     buildTypes {

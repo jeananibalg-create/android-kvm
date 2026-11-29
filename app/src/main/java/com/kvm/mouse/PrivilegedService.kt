@@ -1,5 +1,6 @@
 package com.kvm.mouse
 
+import android.content.ComponentName
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -152,24 +153,18 @@ class OneUiPointerView(context: Context) : View(context) {
     @Volatile var activeCursor = false
 
     private val arrow = Path().apply {
-        // Ponta superior arredondada com hotspot em (0, 0)
         moveTo(0.15f * d, 2.4f * d)
         quadTo(0.1f * d, 0.1f * d, 2.15f * d, 1.45f * d)
-        // Asa direita ampla estilo One UI
         lineTo(13.6f * d, 10.6f * d)
         quadTo(15.2f * d, 11.9f * d, 13.15f * d, 12.45f * d)
-        // Recorte interno direito
         lineTo(9.35f * d, 13.45f * d)
         quadTo(8.3f * d, 13.75f * d, 8.85f * d, 14.7f * d)
-        // Cauda curta arredondada
         lineTo(10.75f * d, 18.0f * d)
         quadTo(11.45f * d, 19.2f * d, 10.15f * d, 19.8f * d)
         lineTo(9.1f * d, 20.3f * d)
         quadTo(7.8f * d, 20.9f * d, 7.15f * d, 19.65f * d)
-        // Recorte interno esquerdo
         lineTo(5.35f * d, 16.15f * d)
         quadTo(4.85f * d, 15.15f * d, 3.95f * d, 15.95f * d)
-        // Asa inferior esquerda arredondada
         lineTo(1.85f * d, 17.8f * d)
         quadTo(0.1f * d, 19.35f * d, 0.15f * d, 17.1f * d)
         close()
@@ -224,8 +219,51 @@ class PrivilegedService : IPrivileged.Stub() {
         }
     }
 
+    override fun ensureAccessibilityOverlay(pkgName: String, className: String): String {
+        return try {
+            val full = "$pkgName/$className"
+            val short = "$pkgName/.${className.substringAfterLast('.')}"
+            val cur = exec("/system/bin/settings", "get", "secure", "enabled_accessibility_services").trim()
+            val list = if (cur.isEmpty() || cur == "null") {
+                mutableListOf()
+            } else {
+                cur.split(':').filter { it.isNotBlank() }.toMutableList()
+            }
+            val already = list.any {
+                val cn = ComponentName.unflattenFromString(it)
+                (cn != null && cn.packageName == pkgName && cn.className == className) || it == full || it == short
+            }
+            if (!already) {
+                list.add(full)
+                exec("/system/bin/settings", "put", "secure", "enabled_accessibility_services", list.joinToString(":"))
+            }
+            exec("/system/bin/settings", "put", "secure", "accessibility_enabled", "1")
+            val verify = exec("/system/bin/settings", "get", "secure", "enabled_accessibility_services").trim()
+            if (verify.contains(pkgName)) "OK" else "FALHA_SETTINGS ($verify)"
+        } catch (t: Throwable) {
+            "ERRO (${t.javaClass.simpleName}: ${t.message})"
+        }
+    }
+
+    override fun disableAccessibilityOverlay(pkgName: String, className: String) {
+        try {
+            val full = "$pkgName/$className"
+            val short = "$pkgName/.${className.substringAfterLast('.')}"
+            val cur = exec("/system/bin/settings", "get", "secure", "enabled_accessibility_services").trim()
+            if (cur.isEmpty() || cur == "null") return
+            val filtered = cur.split(':').filter { entry ->
+                if (entry.isBlank()) return@filter false
+                val cn = ComponentName.unflattenFromString(entry)
+                val match = (cn != null && cn.packageName == pkgName && cn.className == className) || entry == full || entry == short
+                !match
+            }
+            exec("/system/bin/settings", "put", "secure", "enabled_accessibility_services", filtered.joinToString(":"))
+        } catch (_: Throwable) {
+        }
+    }
+
     // =====================================================================
-    // OVERLAY DO SISTEMA (acima do painel superior / notificações via uid=2000)
+    // OVERLAY SECUNDÁRIO DO SHELL (fallback se AccessibilityService ainda não conectou)
     // =====================================================================
 
     private val cursorThread = HandlerThread("kvm-sys-cursor").apply { start() }
@@ -278,7 +316,6 @@ class PrivilegedService : IPrivileged.Stub() {
 
         val d = dispCtx.resources.displayMetrics.density
         val size = (36f * d).toInt().coerceAtLeast(36)
-        // Camadas de sistema acima da cortina de notificações / configurações rápidas
         val candidateTypes = intArrayOf(2015, 2018, 2026, 2027, 2006)
         var lastErr: Throwable? = null
 
@@ -671,7 +708,6 @@ class PrivilegedService : IPrivileged.Stub() {
     }
 
     override fun mouseMove(x: Float, y: Float, buttons: Int, wheel: Int, pan: Int, displayId: Int) {
-        scheduleSystemCursor(x, y, true, displayId)
         synchronized(injectLock) {
             try {
                 val now = SystemClock.uptimeMillis()
@@ -724,7 +760,6 @@ class PrivilegedService : IPrivileged.Stub() {
     }
 
     override fun mouseExit(x: Float, y: Float, displayId: Int) {
-        scheduleSystemCursor(x, y, false, displayId)
         synchronized(injectLock) {
             try {
                 val now = SystemClock.uptimeMillis()
@@ -771,9 +806,12 @@ class PrivilegedService : IPrivileged.Stub() {
             }
         )
         sb.appendLine(
-            "overlay de sistema (painel superior): " + when {
+            "camada acessibilidade (painel superior): " + if (KvmCursorAccessibilityService.isReady()) "ATIVA (TYPE_ACCESSIBILITY_OVERLAY)" else "INATIVA"
+        )
+        sb.appendLine(
+            "overlay shell secundário: " + when {
                 sysOverlayReady -> "ATIVO (tipo=$sysOverlayType)"
-                sysOverlayFailed -> "FALLBACK APP (${sysOverlayError ?: "erro"})"
+                sysOverlayFailed -> "INDISPONÍVEL (${sysOverlayError ?: "erro"})"
                 else -> "AGUARDANDO"
             }
         )
