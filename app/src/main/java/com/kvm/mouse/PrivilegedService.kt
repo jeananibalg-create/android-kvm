@@ -2,6 +2,7 @@ package com.kvm.mouse
 
 import android.os.Process
 import android.os.SystemClock
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
@@ -252,8 +253,17 @@ class PrivilegedService : IPrivileged.Stub() {
         var changed = false
         try {
             while (sess.alive) {
-                if (Os.poll(pfd, 100) <= 0) continue
-                val n = Os.read(fd, buf, 0, buf.size)
+                val ready = try {
+                    Os.poll(pfd, 100)
+                } catch (e: ErrnoException) {
+                    if (e.errno == OsConstants.EINTR) continue else break
+                }
+                if (ready <= 0) continue
+                val n = try {
+                    Os.read(fd, buf, 0, buf.size)
+                } catch (e: ErrnoException) {
+                    if (e.errno == OsConstants.EINTR || e.errno == OsConstants.EAGAIN) continue else break
+                }
                 if (n <= 0) break
                 var off = 0
                 while (off + evSize <= n) {
@@ -316,7 +326,7 @@ class PrivilegedService : IPrivileged.Stub() {
     }
 
     // =====================================================================
-    // ESCRAVO: posicionamento direto em coordenadas (X, Y) com latência zero (v2.1)
+    // ESCRAVO: posicionamento direto em coordenadas (X, Y) com latência zero
     // =====================================================================
 
     private val injectLock = Any()

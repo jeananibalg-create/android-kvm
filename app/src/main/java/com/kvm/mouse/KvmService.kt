@@ -5,15 +5,16 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.CornerPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -71,44 +72,54 @@ class KvmService : Service() {
         fun testEnter(edge: Edge): Boolean = instance?.simulateEnter(edge) ?: false
     }
 
+    /** Seta no estilo Samsung One UI / Material com cantos arredondados via curvas Bézier nativas. */
     private class CursorView(context: Context) : View(context) {
         private val d = context.resources.displayMetrics.density
         @Volatile var curX = 0f
         @Volatile var curY = 0f
         @Volatile var activeCursor = false
 
-        private val cornerEffect = CornerPathEffect(1.65f * d)
-
         private val arrow = Path().apply {
-            moveTo(0f, 0f)
-            lineTo(0f, 17.6f * d)
-            lineTo(4.4f * d, 13.9f * d)
-            lineTo(7.2f * d, 19.8f * d)
-            lineTo(9.7f * d, 18.6f * d)
-            lineTo(6.9f * d, 12.8f * d)
-            lineTo(12.4f * d, 12.8f * d)
+            // Ponta superior arredondada (hotspot exato em 0,0)
+            moveTo(0.25f * d, 1.8f * d)
+            quadTo(0.2f * d, 0.2f * d, 1.55f * d, 1.15f * d)
+            // Asa direita arredondada
+            lineTo(12.2f * d, 11.4f * d)
+            quadTo(13.6f * d, 12.75f * d, 11.7f * d, 13.05f * d)
+            // Recorte interno direito
+            lineTo(8.3f * d, 13.45f * d)
+            quadTo(7.25f * d, 13.55f * d, 7.75f * d, 14.5f * d)
+            // Cauda inferior direita arredondada
+            lineTo(10.0f * d, 18.85f * d)
+            quadTo(10.65f * d, 20.1f * d, 9.35f * d, 20.65f * d)
+            // Cauda inferior esquerda arredondada
+            lineTo(8.35f * d, 21.05f * d)
+            quadTo(7.15f * d, 21.55f * d, 6.6f * d, 20.35f * d)
+            // Recorte interno esquerdo
+            lineTo(4.85f * d, 15.8f * d)
+            quadTo(4.35f * d, 14.65f * d, 3.4f * d, 15.5f * d)
+            // Asa inferior esquerda arredondada
+            lineTo(1.4f * d, 17.3f * d)
+            quadTo(0.2f * d, 18.4f * d, 0.25f * d, 16.75f * d)
             close()
         }
 
         private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(75, 0, 0, 0)
+            color = Color.argb(80, 0, 0, 0)
             style = Paint.Style.FILL
-            pathEffect = cornerEffect
         }
 
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             style = Paint.Style.FILL
-            pathEffect = cornerEffect
         }
 
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(28, 28, 30)
             style = Paint.Style.STROKE
-            strokeWidth = 1.35f * d
+            strokeWidth = 1.4f * d
             strokeJoin = Paint.Join.ROUND
             strokeCap = Paint.Cap.ROUND
-            pathEffect = cornerEffect
         }
 
         fun update(x: Float, y: Float, show: Boolean) {
@@ -118,13 +129,20 @@ class KvmService : Service() {
             postInvalidateOnAnimation()
         }
 
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            if (visibility == VISIBLE && activeCursor) {
+                postInvalidateOnAnimation()
+            }
+        }
+
         override fun onDraw(canvas: Canvas) {
             if (!activeCursor) return
             val x = curX
             val y = curY
 
             canvas.save()
-            canvas.translate(x + 1f * d, y + 1.5f * d)
+            canvas.translate(x + 1.1f * d, y + 1.6f * d)
             canvas.drawPath(arrow, shadowPaint)
             canvas.restore()
 
@@ -158,9 +176,22 @@ class KvmService : Service() {
     @Volatile private var pendingSession = 0
     @Volatile private var lastPing = 0L
 
+    private val unlockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_USER_PRESENT && isMaster) {
+                if (remotePeer != null) {
+                    abortRemote("Tela do Mestre desbloqueada")
+                }
+                KvmState.armed = true
+                rebuildStrips()
+            }
+        }
+    }
+
     // ---- Escravo ----
     @Volatile private var active = false
     @Volatile private var enteredAtMs = 0L
+    @Volatile private var lastMasterRxMs = 0L
     @Volatile private var cursorView: CursorView? = null
     private var entry: Edge? = null
     private var masterAddr: InetAddress? = null
@@ -179,7 +210,7 @@ class KvmService : Service() {
     // ---- Shizuku ----
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
-            .daemon(false).processNameSuffix("kvm").debuggable(false).version(58)
+            .daemon(false).processNameSuffix("kvm").debuggable(false).version(510)
     }
 
     private val connection = object : ServiceConnection {
@@ -240,6 +271,7 @@ class KvmService : Service() {
         getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, null)
 
         if (isMaster) {
+            registerReceiver(unlockReceiver, IntentFilter(Intent.ACTION_USER_PRESENT))
             ui.launch { KvmState.edges.collect { rebuildStrips() } }
             bg.launch {
                 while (isActive) {
@@ -256,7 +288,12 @@ class KvmService : Service() {
                     measure()
                     Net.hello(Build.MODEL, screenW, screenH)
                     val m = masterAddr
-                    if (active && m != null) Net.ping(m)
+                    if (active && m != null) {
+                        Net.ping(m)
+                        if (SystemClock.elapsedRealtime() - lastMasterRxMs > 6000L) {
+                            deactivate()
+                        }
+                    }
                     delay(2000)
                 }
             }
@@ -281,7 +318,12 @@ class KvmService : Service() {
     override fun onDestroy() {
         instance = null
         KvmState.running.value = false
-        if (isMaster) abortRemote("Serviço parado") else deactivate()
+        if (isMaster) {
+            runCatching { unregisterReceiver(unlockReceiver) }
+            abortRemote("Serviço parado")
+        } else {
+            deactivate()
+        }
         runCatching { priv?.stopRemote() }
         ui.cancel()
         bg.cancel()
@@ -377,7 +419,10 @@ class KvmService : Service() {
     }
 
     private fun onDisplaysChanged() {
-        if (measure() && isMaster) rebuildStrips()
+        if (measure()) {
+            if (isMaster) rebuildStrips()
+            else if (active) showCursor(px.coerceIn(0f, spanW), py.coerceIn(0f, spanH))
+        }
     }
 
     private fun startReceiver(s: DatagramSocket) {
@@ -399,7 +444,10 @@ class KvmService : Service() {
     private fun onPacket(b: ByteBuffer, from: InetAddress) {
         val type = b.get()
         when (type) {
-            Proto.REPORT -> if (!isMaster && active) onReport(b)
+            Proto.REPORT -> if (!isMaster && active) {
+                lastMasterRxMs = SystemClock.elapsedRealtime()
+                onReport(b)
+            }
             Proto.ENTER -> if (!isMaster) {
                 val edge = Edge.entries[b.get().toInt()]
                 val ratio = b.getFloat()
@@ -599,6 +647,7 @@ class KvmService : Service() {
         remotePeer = null
         remoteActive = false
         grabbed = false
+        KvmState.armed = true
         runCatching { priv?.stopRemote() }
         Net.leave(p.host)
         KvmState.setStatus(reason)
@@ -607,7 +656,11 @@ class KvmService : Service() {
     // ------------------------------------------------------------------ ESCRAVO
 
     private fun createCursorOverlay(): CursorView? {
-        cursorView?.let { return it }
+        cursorView?.let { existing ->
+            if (existing.isAttachedToWindow) return existing
+            runCatching { wm.removeViewImmediate(existing) }
+            cursorView = null
+        }
         if (!Settings.canDrawOverlays(this)) return null
         return try {
             val v = CursorView(this).apply {
@@ -638,7 +691,7 @@ class KvmService : Service() {
 
     private fun showCursor(x: Float, y: Float) {
         val existing = cursorView
-        if (existing != null) {
+        if (existing != null && existing.isAttachedToWindow) {
             existing.update(x, y, true)
             if (existing.visibility != View.VISIBLE) {
                 mainHandler.post { if (active) existing.visibility = View.VISIBLE }
@@ -658,7 +711,15 @@ class KvmService : Service() {
     }
 
     private fun moveCursor(x: Float, y: Float) {
-        cursorView?.update(x, y, true)
+        val existing = cursorView
+        if (existing != null && existing.isAttachedToWindow) {
+            existing.update(x, y, true)
+            if (existing.visibility != View.VISIBLE) {
+                mainHandler.post { if (active) existing.visibility = View.VISIBLE }
+            }
+        } else {
+            showCursor(x, y)
+        }
     }
 
     private fun hideCursor() {
@@ -680,6 +741,7 @@ class KvmService : Service() {
         masterW: Int = 0,
         masterH: Int = 0
     ) {
+        lastMasterRxMs = SystemClock.elapsedRealtime()
         if (session == lastSession) {
             Net.ack(from, session, screenW, screenH)
             return
@@ -728,7 +790,7 @@ class KvmService : Service() {
         KvmState.log("seta direta XY (${screenW}x${screenH}): borda ${e.label} X=${px.toInt()}, Y=${py.toInt()} (razão ${"%.2f".format(ratio)})")
         KvmState.setStatus("Seta do Mestre ativa")
 
-        // Posiciona instantaneamente na coordenada exata (latência zero, estilo v2.1)
+        // Posiciona instantaneamente na coordenada exata (latência zero)
         p.mouseMove(px, py, 0, 0, 0, activeDisplayId)
     }
 
