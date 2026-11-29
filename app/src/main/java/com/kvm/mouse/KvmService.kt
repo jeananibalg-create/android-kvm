@@ -48,6 +48,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 class KvmService : Service() {
@@ -75,8 +76,6 @@ class KvmService : Service() {
     /** Seta no estilo Samsung One UI / Material com cantos arredondados via curvas Bézier nativas. */
     private class CursorView(context: Context) : View(context) {
         private val d = context.resources.displayMetrics.density
-        @Volatile var curX = 0f
-        @Volatile var curY = 0f
         @Volatile var activeCursor = false
 
         private val arrow = Path().apply {
@@ -122,35 +121,23 @@ class KvmService : Service() {
             strokeCap = Paint.Cap.ROUND
         }
 
-        fun update(x: Float, y: Float, show: Boolean) {
-            curX = x
-            curY = y
-            activeCursor = show
-            postInvalidateOnAnimation()
-        }
-
         override fun onWindowVisibilityChanged(visibility: Int) {
             super.onWindowVisibilityChanged(visibility)
             if (visibility == VISIBLE && activeCursor) {
-                postInvalidateOnAnimation()
+                invalidate()
             }
         }
 
         override fun onDraw(canvas: Canvas) {
             if (!activeCursor) return
-            val x = curX
-            val y = curY
 
             canvas.save()
-            canvas.translate(x + 1.1f * d, y + 1.6f * d)
+            canvas.translate(1.1f * d, 1.6f * d)
             canvas.drawPath(arrow, shadowPaint)
             canvas.restore()
 
-            canvas.save()
-            canvas.translate(x, y)
             canvas.drawPath(arrow, fillPaint)
             canvas.drawPath(arrow, strokePaint)
-            canvas.restore()
         }
     }
 
@@ -193,6 +180,11 @@ class KvmService : Service() {
     @Volatile private var enteredAtMs = 0L
     @Volatile private var lastMasterRxMs = 0L
     @Volatile private var cursorView: CursorView? = null
+    private var cursorLp: WindowManager.LayoutParams? = null
+    private val cursorDirty = AtomicBoolean(false)
+    @Volatile private var targetCursorX = 0f
+    @Volatile private var targetCursorY = 0f
+    @Volatile private var targetCursorVisible = false
     private var entry: Edge? = null
     private var masterAddr: InetAddress? = null
     private var lastSession = 0
@@ -210,7 +202,7 @@ class KvmService : Service() {
     // ---- Shizuku ----
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
-            .daemon(false).processNameSuffix("kvm").debuggable(false).version(510)
+            .daemon(false).processNameSuffix("kvm").debuggable(false).version(511)
     }
 
     private val connection = object : ServiceConnection {
@@ -332,6 +324,7 @@ class KvmService : Service() {
         strips.clear()
         cursorView?.let { runCatching { wm.removeViewImmediate(it) } }
         cursorView = null
+        cursorLp = null
         runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener) }
         runCatching { cpuLock?.release() }
         runCatching { wifiLock?.release() }
@@ -657,18 +650,22 @@ class KvmService : Service() {
 
     private fun createCursorOverlay(): CursorView? {
         cursorView?.let { existing ->
-            if (existing.isAttachedToWindow) return existing
+            if (existing.isAttachedToWindow && cursorLp != null) return existing
             runCatching { wm.removeViewImmediate(existing) }
             cursorView = null
+            cursorLp = null
         }
         if (!Settings.canDrawOverlays(this)) return null
         return try {
+            val d = resources.displayMetrics.density
+            val w = (24f * d).toInt().coerceAtLeast(24)
+            val h = (30f * d).toInt().coerceAtLeast(30)
             val v = CursorView(this).apply {
                 visibility = View.GONE
             }
             val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
+                w,
+                h,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -677,11 +674,14 @@ class KvmService : Service() {
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                 fitInsetsTypes = 0
             }
             wm.addView(v, lp)
             cursorView = v
+            cursorLp = lp
             v
         } catch (t: Throwable) {
             KvmState.log("ERRO ao criar cursor visual: ${t.message}")
@@ -689,48 +689,56 @@ class KvmService : Service() {
         }
     }
 
-    private fun showCursor(x: Float, y: Float) {
-        val existing = cursorView
-        if (existing != null && existing.isAttachedToWindow) {
-            existing.update(x, y, true)
-            if (existing.visibility != View.VISIBLE) {
-                mainHandler.post { if (active) existing.visibility = View.VISIBLE }
+    private fun syncCursor(x: Float, y: Float, show: Boolean) {
+        targetCursorX = x
+        targetCursorY = y
+        targetCursorVisible = show
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cursorDirty.set(false)
+            applyCursorState()
+        } else if (cursorDirty.compareAndSet(false, true)) {
+            mainHandler.post {
+                cursorDirty.set(false)
+                applyCursorState()
+            }
+        }
+    }
+
+    private fun applyCursorState() {
+        val show = targetCursorVisible && active
+        if (!show) {
+            val v = cursorView ?: return
+            v.activeCursor = false
+            if (v.visibility != View.GONE) {
+                v.visibility = View.GONE
             }
             return
         }
-        if (!Settings.canDrawOverlays(this)) {
-            KvmState.log("escravo sem permissão Sobrepor apps: seta invisível")
-            return
-        }
-        mainHandler.post {
-            if (!active) return@post
-            val v = createCursorOverlay() ?: return@post
-            v.update(x, y, true)
+        if (!Settings.canDrawOverlays(this)) return
+        val v = createCursorOverlay() ?: return
+        val lp = cursorLp ?: return
+        val nx = targetCursorX.toInt()
+        val ny = targetCursorY.toInt()
+        val wasHidden = !v.activeCursor || v.visibility != View.VISIBLE
+        v.activeCursor = true
+        if (v.visibility != View.VISIBLE) {
             v.visibility = View.VISIBLE
         }
-    }
-
-    private fun moveCursor(x: Float, y: Float) {
-        val existing = cursorView
-        if (existing != null && existing.isAttachedToWindow) {
-            existing.update(x, y, true)
-            if (existing.visibility != View.VISIBLE) {
-                mainHandler.post { if (active) existing.visibility = View.VISIBLE }
-            }
-        } else {
-            showCursor(x, y)
+        if (lp.x != nx || lp.y != ny || wasHidden) {
+            lp.x = nx
+            lp.y = ny
+            runCatching { wm.updateViewLayout(v, lp) }
+        }
+        if (wasHidden) {
+            v.invalidate()
         }
     }
 
-    private fun hideCursor() {
-        val v = cursorView ?: return
-        v.update(0f, 0f, false)
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            v.visibility = View.GONE
-        } else {
-            mainHandler.post { if (!active) v.visibility = View.GONE }
-        }
-    }
+    private fun showCursor(x: Float, y: Float) = syncCursor(x, y, true)
+
+    private fun moveCursor(x: Float, y: Float) = syncCursor(x, y, true)
+
+    private fun hideCursor() = syncCursor(0f, 0f, false)
 
     private fun onEnter(
         from: InetAddress,
