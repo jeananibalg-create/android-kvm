@@ -137,7 +137,7 @@ class KvmService : Service() {
     // ---- Shizuku ----
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
-            .daemon(false).processNameSuffix("kvm").debuggable(false).version(516)
+            .daemon(false).processNameSuffix("kvm").debuggable(false).version(517)
     }
 
     private val connection = object : ServiceConnection {
@@ -148,10 +148,11 @@ class KvmService : Service() {
             KvmState.log("Shizuku: serviço privilegiado conectado")
             if (!isMaster) {
                 bg.launch {
-                    val status = runCatching { p.syncCursor(0f, 0f, false, activeDisplayId) }
+                    val dens = resources.displayMetrics.density
+                    val status = runCatching { p.syncCursor(0f, 0f, false, activeDisplayId, dens) }
                         .getOrElse { "ERR:ipc(${it.message})" }
                     activeLayerName = if (status.startsWith("OK:")) {
-                        "SHELL_OVERLAY (acima do painel)"
+                        "SURFACE_CONTROL (acima do painel)"
                     } else if (Settings.canDrawOverlays(this@KvmService)) {
                         "APP_OVERLAY (atrás do painel)"
                     } else {
@@ -692,13 +693,14 @@ class KvmService : Service() {
         cursorVisible = true
         val prevLayer = activeLayerName
 
-        val shellStatus = runCatching { priv?.syncCursor(x, y, true, activeDisplayId) ?: "ERR:sem_priv" }
+        val dens = resources.displayMetrics.density
+        val shellStatus = runCatching { priv?.syncCursor(x, y, true, activeDisplayId, dens) ?: "ERR:sem_priv" }
             .getOrElse { "ERR:ipc(${it.message})" }
 
         val newLayer: String = when {
             shellStatus.startsWith("OK:") -> {
                 syncFallbackCursor(0f, 0f, false)
-                "SHELL_OVERLAY (acima do painel)"
+                "SURFACE_CONTROL (acima do painel)"
             }
             Settings.canDrawOverlays(this) -> {
                 syncFallbackCursor(x, y, true)
@@ -719,7 +721,7 @@ class KvmService : Service() {
     private fun hideCursorOnly(reason: String) {
         if (!cursorVisible) return
         cursorVisible = false
-        runCatching { priv?.syncCursor(px, py, false, activeDisplayId) }
+        runCatching { priv?.syncCursor(px, py, false, activeDisplayId, resources.displayMetrics.density) }
         syncFallbackCursor(0f, 0f, false)
         KvmState.log("seta oculta ($reason) em pos=(${px.toInt()},${py.toInt()})")
     }
@@ -866,7 +868,7 @@ class KvmService : Service() {
         px = 0f
         py = 0f
         push = 0f
-        runCatching { priv?.syncCursor(0f, 0f, false, activeDisplayId) }
+        runCatching { priv?.syncCursor(0f, 0f, false, activeDisplayId, resources.displayMetrics.density) }
         syncFallbackCursor(0f, 0f, false)
         try {
             priv?.mouseExit(exitX, exitY, activeDisplayId)

@@ -1,15 +1,13 @@
 package com.kvm.mouse
 
 import android.content.Context
+import android.content.res.Resources
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.hardware.display.DisplayManager
-import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
+import android.graphics.PorterDuff
 import android.os.Process
 import android.os.SystemClock
 import android.system.ErrnoException
@@ -17,14 +15,14 @@ import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
 import android.view.Display
-import android.view.Gravity
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceControl
 import android.view.View
-import android.view.WindowManager
 import java.io.File
 import java.io.FileDescriptor
 import java.net.DatagramPacket
@@ -32,9 +30,6 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 
@@ -144,52 +139,45 @@ private fun resolveInjector(): (InputEvent) -> Unit {
     throw IllegalStateException("InputManager indisponível", last)
 }
 
-/** Ponteiro visual Samsung One UI / Material com cantos suaves e cauda compacta. */
-class OneUiPointerView(context: Context) : View(context) {
-    private val d = context.resources.displayMetrics.density
-    val hotspotPad = (6f * d).toInt().coerceAtLeast(6)
+/** Desenho vetorial do ponteiro estilo Samsung One UI / Material Design. */
+object OneUiPointerArtist {
+    fun hotspotPad(d: Float): Int = (6f * d).toInt().coerceAtLeast(6)
+    fun canvasSize(d: Float): Int = (36f * d).toInt().coerceAtLeast(36)
 
-    @Volatile var activeCursor = false
+    fun draw(canvas: Canvas, d: Float, pad: Float) {
+        val arrow = Path().apply {
+            moveTo(0.15f * d, 2.4f * d)
+            quadTo(0.1f * d, 0.1f * d, 2.15f * d, 1.45f * d)
+            lineTo(13.6f * d, 10.6f * d)
+            quadTo(15.2f * d, 11.9f * d, 13.15f * d, 12.45f * d)
+            lineTo(9.35f * d, 13.45f * d)
+            quadTo(8.3f * d, 13.75f * d, 8.85f * d, 14.7f * d)
+            lineTo(10.75f * d, 18.0f * d)
+            quadTo(11.45f * d, 19.2f * d, 10.15f * d, 19.8f * d)
+            lineTo(9.1f * d, 20.3f * d)
+            quadTo(7.8f * d, 20.9f * d, 7.15f * d, 19.65f * d)
+            lineTo(5.35f * d, 16.15f * d)
+            quadTo(4.85f * d, 15.15f * d, 3.95f * d, 15.95f * d)
+            lineTo(1.85f * d, 17.8f * d)
+            quadTo(0.1f * d, 19.35f * d, 0.15f * d, 17.1f * d)
+            close()
+        }
 
-    private val arrow = Path().apply {
-        moveTo(0.15f * d, 2.4f * d)
-        quadTo(0.1f * d, 0.1f * d, 2.15f * d, 1.45f * d)
-        lineTo(13.6f * d, 10.6f * d)
-        quadTo(15.2f * d, 11.9f * d, 13.15f * d, 12.45f * d)
-        lineTo(9.35f * d, 13.45f * d)
-        quadTo(8.3f * d, 13.75f * d, 8.85f * d, 14.7f * d)
-        lineTo(10.75f * d, 18.0f * d)
-        quadTo(11.45f * d, 19.2f * d, 10.15f * d, 19.8f * d)
-        lineTo(9.1f * d, 20.3f * d)
-        quadTo(7.8f * d, 20.9f * d, 7.15f * d, 19.65f * d)
-        lineTo(5.35f * d, 16.15f * d)
-        quadTo(4.85f * d, 15.15f * d, 3.95f * d, 15.95f * d)
-        lineTo(1.85f * d, 17.8f * d)
-        quadTo(0.1f * d, 19.35f * d, 0.15f * d, 17.1f * d)
-        close()
-    }
-
-    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(72, 0, 0, 0)
-        style = Paint.Style.FILL
-    }
-
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        style = Paint.Style.FILL
-    }
-
-    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(28, 28, 30)
-        style = Paint.Style.STROKE
-        strokeWidth = 1.55f * d
-        strokeJoin = Paint.Join.ROUND
-        strokeCap = Paint.Cap.ROUND
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        if (!activeCursor) return
-        val pad = hotspotPad.toFloat()
+        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(74, 0, 0, 0)
+            style = Paint.Style.FILL
+        }
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(28, 28, 30)
+            style = Paint.Style.STROKE
+            strokeWidth = 1.55f * d
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
 
         canvas.save()
         canvas.translate(pad + 1.0f * d, pad + 1.7f * d)
@@ -201,6 +189,18 @@ class OneUiPointerView(context: Context) : View(context) {
         canvas.drawPath(arrow, fillPaint)
         canvas.drawPath(arrow, strokePaint)
         canvas.restore()
+    }
+}
+
+class OneUiPointerView(context: Context) : View(context) {
+    private val d = context.resources.displayMetrics.density
+    val hotspotPad = OneUiPointerArtist.hotspotPad(d)
+
+    @Volatile var activeCursor = false
+
+    override fun onDraw(canvas: Canvas) {
+        if (!activeCursor) return
+        OneUiPointerArtist.draw(canvas, d, hotspotPad.toFloat())
     }
 }
 
@@ -219,198 +219,102 @@ class PrivilegedService : IPrivileged.Stub() {
     }
 
     // =====================================================================
-    // OVERLAY DO SHELL (uid=2000 possui HIDE_NON_SYSTEM_OVERLAY_WINDOWS)
+    // CURSOR DIRETO NO SURFACEFLINGER (acima do painel superior sem WindowManager)
     // =====================================================================
 
-    private val cursorThread = HandlerThread("kvm-sys-cursor").apply { start() }
-    private val cursorHandler = Handler(cursorThread.looper)
-    private val sysDirty = AtomicBoolean(false)
-    @Volatile private var sysTargetX = 0f
-    @Volatile private var sysTargetY = 0f
-    @Volatile private var sysTargetVisible = false
-    @Volatile private var sysTargetDisplayId = Display.DEFAULT_DISPLAY
-    @Volatile private var sysOverlayFailed = false
-    @Volatile private var sysOverlayReady = false
-    @Volatile private var sysOverlayType = 0
-    @Volatile private var sysOverlayStatus = "AGUARDANDO"
+    private val surfaceLock = Any()
+    private var cursorSc: SurfaceControl? = null
+    private var cursorSurface: Surface? = null
+    private var cursorPad = 16
+    private var cursorDensity = 0f
+    @Volatile private var surfaceFailed = false
+    @Volatile private var surfaceReady = false
+    @Volatile private var surfaceStatus = "AGUARDANDO"
 
-    private var sysWm: WindowManager? = null
-    private var sysView: OneUiPointerView? = null
-    private var sysLp: WindowManager.LayoutParams? = null
-    private var sysAttachedDisplayId = -1
-
-    private fun obtainShellBaseContext(): Context {
-        val atClass = Class.forName("android.app.ActivityThread")
-        val current = runCatching { atClass.getMethod("currentActivityThread").invoke(null) }.getOrNull()
-        val at = current ?: atClass.getMethod("systemMain").invoke(null)
-        val sysCtx = atClass.getMethod("getSystemContext").invoke(at) as Context
-        return sysCtx.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY)
-    }
-
-    private fun ensureSystemCursorOnThread(displayId: Int): Boolean {
-        if (sysOverlayFailed) return false
-        val existing = sysView
-        if (existing != null && existing.isAttachedToWindow && sysLp != null && sysWm != null && sysAttachedDisplayId == displayId) {
-            sysOverlayReady = true
+    private fun ensureSurfaceCursorLocked(density: Float): Boolean {
+        if (surfaceFailed) return false
+        val d = if (density > 0.5f) density else Resources.getSystem().displayMetrics.density.coerceAtLeast(1f)
+        if (cursorSc != null && cursorSurface != null && kotlin.math.abs(cursorDensity - d) < 0.05f) {
+            surfaceReady = true
             return true
         }
-        removeSystemCursorOnThread()
-        val baseShellCtx = try {
-            obtainShellBaseContext()
+        releaseSurfaceCursorLocked()
+        return try {
+            val size = OneUiPointerArtist.canvasSize(d)
+            val pad = OneUiPointerArtist.hotspotPad(d)
+            val sc = SurfaceControl.Builder()
+                .setName("KvmCursor")
+                .setBufferSize(size, size)
+                .setFormat(PixelFormat.TRANSLUCENT)
+                .build()
+            val surf = Surface(sc)
+            val canvas = surf.lockCanvas(null)
+            try {
+                canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                OneUiPointerArtist.draw(canvas, d, pad.toFloat())
+            } finally {
+                surf.unlockCanvasAndPost(canvas)
+            }
+            SurfaceControl.Transaction()
+                .setLayer(sc, 1_000_000_000)
+                .setAlpha(sc, 1.0f)
+                .setVisibility(sc, false)
+                .apply()
+
+            cursorSc = sc
+            cursorSurface = surf
+            cursorPad = pad
+            cursorDensity = d
+            surfaceReady = true
+            surfaceStatus = "OK:SURFACE_CONTROL(size=$size,d=${"%.2f".format(d)})"
+            true
         } catch (t: Throwable) {
             val root = t.cause ?: t
-            sysOverlayStatus = "ERR:contexto_shell(${root.javaClass.simpleName}:${root.message})"
-            sysOverlayFailed = true
-            return false
+            releaseSurfaceCursorLocked()
+            surfaceFailed = true
+            surfaceReady = false
+            surfaceStatus = "ERR:SurfaceControl(${root.javaClass.simpleName}:${root.message})"
+            false
         }
-        val dispCtx = if (displayId > 0) {
-            val dm = baseShellCtx.getSystemService(DisplayManager::class.java)
-            val disp = dm?.getDisplay(displayId)
-            if (disp != null) baseShellCtx.createDisplayContext(disp) else baseShellCtx
-        } else {
-            baseShellCtx
-        }
+    }
 
-        val d = dispCtx.resources.displayMetrics.density
-        val size = (36f * d).toInt().coerceAtLeast(36)
-        // 2038 = TYPE_APPLICATION_OVERLAY (camada 22, acima da cortina de notificações camada 17;
-        // com.android.shell possui HIDE_NON_SYSTEM_OVERLAY_WINDOWS e não é ocultado pela One UI)
-        val candidateTypes = intArrayOf(
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            2005,
-            2015,
-            2006
-        )
-        var lastErr: Throwable? = null
-
-        for (winType in candidateTypes) {
-            val targetCtx = if (Build.VERSION.SDK_INT >= 30) {
-                runCatching { dispCtx.createWindowContext(winType, null) }.getOrDefault(dispCtx)
-            } else {
-                dispCtx
+    private fun releaseSurfaceCursorLocked() {
+        runCatching { cursorSurface?.release() }
+        cursorSurface = null
+        runCatching {
+            cursorSc?.let { sc ->
+                SurfaceControl.Transaction().setVisibility(sc, false).apply()
+                sc.release()
             }
-            val wm = targetCtx.getSystemService(WindowManager::class.java) ?: continue
+        }
+        cursorSc = null
+        cursorDensity = 0f
+        surfaceReady = false
+    }
+
+    private fun updateSurfaceCursor(x: Float, y: Float, visible: Boolean, density: Float): String {
+        if (surfaceFailed) return surfaceStatus
+        synchronized(surfaceLock) {
+            if (!ensureSurfaceCursorLocked(density)) return surfaceStatus
+            val sc = cursorSc ?: return surfaceStatus
             try {
-                val v = OneUiPointerView(targetCtx).apply {
-                    visibility = View.GONE
+                val tx = SurfaceControl.Transaction()
+                    .setLayer(sc, 1_000_000_000)
+                    .setVisibility(sc, visible)
+                if (visible) {
+                    tx.setPosition(sc, x - cursorPad, y - cursorPad)
                 }
-                val lp = WindowManager.LayoutParams(
-                    size,
-                    size,
-                    winType,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                    PixelFormat.TRANSLUCENT
-                ).apply {
-                    packageName = "com.android.shell"
-                    gravity = Gravity.TOP or Gravity.START
-                    x = 0
-                    y = 0
-                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                    fitInsetsTypes = 0
-                }
-                wm.addView(v, lp)
-                sysWm = wm
-                sysView = v
-                sysLp = lp
-                sysAttachedDisplayId = displayId
-                sysOverlayType = winType
-                sysOverlayStatus = "OK:SHELL_OVERLAY($winType)"
-                sysOverlayReady = true
-                return true
+                tx.apply()
             } catch (t: Throwable) {
-                lastErr = t.cause ?: t
+                val root = t.cause ?: t
+                surfaceStatus = "ERR:tx(${root.javaClass.simpleName}:${root.message})"
             }
-        }
-        sysOverlayStatus = "ERR:addView(${lastErr?.javaClass?.simpleName}:${lastErr?.message})"
-        sysOverlayFailed = true
-        sysOverlayReady = false
-        return false
-    }
-
-    private fun removeSystemCursorOnThread() {
-        val v = sysView
-        val wm = sysWm
-        if (v != null && wm != null) {
-            runCatching { wm.removeViewImmediate(v) }
-        }
-        sysView = null
-        sysLp = null
-        sysWm = null
-        sysAttachedDisplayId = -1
-        sysOverlayReady = false
-    }
-
-    private fun applySystemCursorOnThread() {
-        val show = sysTargetVisible
-        val dispId = sysTargetDisplayId
-        if (!sysOverlayReady && !sysOverlayFailed) {
-            ensureSystemCursorOnThread(dispId)
-        }
-        if (!show) {
-            val v = sysView ?: return
-            v.activeCursor = false
-            if (v.visibility != View.GONE) {
-                v.visibility = View.GONE
-            }
-            return
-        }
-        if (!ensureSystemCursorOnThread(dispId)) return
-        val v = sysView ?: return
-        val lp = sysLp ?: return
-        val wm = sysWm ?: return
-        val nx = sysTargetX.toInt() - v.hotspotPad
-        val ny = sysTargetY.toInt() - v.hotspotPad
-        val wasHidden = !v.activeCursor || v.visibility != View.VISIBLE
-        v.activeCursor = true
-        if (v.visibility != View.VISIBLE) {
-            v.visibility = View.VISIBLE
-        }
-        if (lp.x != nx || lp.y != ny || wasHidden) {
-            lp.x = nx
-            lp.y = ny
-            runCatching { wm.updateViewLayout(v, lp) }
-        }
-        if (wasHidden) {
-            v.invalidate()
+            return surfaceStatus
         }
     }
 
-    private fun scheduleSystemCursor(x: Float, y: Float, visible: Boolean, displayId: Int) {
-        if (sysOverlayFailed) return
-        sysTargetX = x
-        sysTargetY = y
-        sysTargetVisible = visible
-        sysTargetDisplayId = displayId
-        if (sysDirty.compareAndSet(false, true)) {
-            cursorHandler.post {
-                sysDirty.set(false)
-                applySystemCursorOnThread()
-            }
-        }
-    }
-
-    override fun syncCursor(x: Float, y: Float, visible: Boolean, displayId: Int): String {
-        if (sysOverlayFailed) return sysOverlayStatus
-        sysTargetX = x
-        sysTargetY = y
-        sysTargetVisible = visible
-        sysTargetDisplayId = displayId
-        if (!sysOverlayReady) {
-            val latch = CountDownLatch(1)
-            cursorHandler.post {
-                sysDirty.set(false)
-                applySystemCursorOnThread()
-                latch.countDown()
-            }
-            runCatching { latch.await(200, TimeUnit.MILLISECONDS) }
-            return sysOverlayStatus
-        }
-        scheduleSystemCursor(x, y, visible, displayId)
-        return sysOverlayStatus
+    override fun syncCursor(x: Float, y: Float, visible: Boolean, displayId: Int, density: Float): String {
+        return updateSurfaceCursor(x, y, visible, density)
     }
 
     // =====================================================================
@@ -672,7 +576,9 @@ class PrivilegedService : IPrivileged.Stub() {
     }
 
     override fun mouseMove(x: Float, y: Float, buttons: Int, wheel: Int, pan: Int, displayId: Int) {
-        scheduleSystemCursor(x, y, true, displayId)
+        if (surfaceReady) {
+            updateSurfaceCursor(x, y, true, cursorDensity)
+        }
         synchronized(injectLock) {
             try {
                 val now = SystemClock.uptimeMillis()
@@ -725,7 +631,9 @@ class PrivilegedService : IPrivileged.Stub() {
     }
 
     override fun mouseExit(x: Float, y: Float, displayId: Int) {
-        scheduleSystemCursor(x, y, false, displayId)
+        if (surfaceReady) {
+            updateSurfaceCursor(x, y, false, cursorDensity)
+        }
         synchronized(injectLock) {
             try {
                 val now = SystemClock.uptimeMillis()
@@ -771,7 +679,7 @@ class PrivilegedService : IPrivileged.Stub() {
                 "FALHA (${t.message})"
             }
         )
-        sb.appendLine("overlay privilegiado (painel superior): $sysOverlayStatus")
+        sb.appendLine("overlay SurfaceControl (painel superior): $surfaceStatus")
         sb.appendLine("dispositivos de entrada (getevent -p):")
         try {
             val all = listInputNodes()
@@ -790,10 +698,7 @@ class PrivilegedService : IPrivileged.Stub() {
     }
 
     override fun destroy() {
-        cursorHandler.post {
-            removeSystemCursorOnThread()
-            cursorThread.quitSafely()
-        }
+        synchronized(surfaceLock) { releaseSurfaceCursorLocked() }
         exitProcess(0)
     }
 }
