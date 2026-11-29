@@ -6,10 +6,15 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Point
 import android.hardware.display.DisplayManager
@@ -21,6 +26,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
@@ -64,6 +70,65 @@ class KvmService : Service() {
         fun testEnter(edge: Edge): Boolean = instance?.simulateEnter(edge) ?: false
     }
 
+    private class CursorView(context: Context) : View(context) {
+        private val d = context.resources.displayMetrics.density
+        @Volatile var curX = 0f
+        @Volatile var curY = 0f
+        @Volatile var activeCursor = false
+
+        private val arrow = Path().apply {
+            moveTo(0f, 0f)
+            lineTo(0f, 18f * d)
+            lineTo(4.2f * d, 14.2f * d)
+            lineTo(7.2f * d, 20.5f * d)
+            lineTo(9.6f * d, 19.4f * d)
+            lineTo(6.6f * d, 13.1f * d)
+            lineTo(12.2f * d, 13.1f * d)
+            close()
+        }
+
+        private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(95, 0, 0, 0)
+            style = Paint.Style.FILL
+        }
+
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            style = Paint.Style.STROKE
+            strokeWidth = 1.4f * d
+            strokeJoin = Paint.Join.ROUND
+        }
+
+        fun update(x: Float, y: Float, show: Boolean) {
+            curX = x
+            curY = y
+            activeCursor = show
+            postInvalidateOnAnimation()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            if (!activeCursor) return
+            val x = curX
+            val y = curY
+
+            canvas.save()
+            canvas.translate(x + 1f * d, y + 1.5f * d)
+            canvas.drawPath(arrow, shadowPaint)
+            canvas.restore()
+
+            canvas.save()
+            canvas.translate(x, y)
+            canvas.drawPath(arrow, fillPaint)
+            canvas.drawPath(arrow, strokePaint)
+            canvas.restore()
+        }
+    }
+
     private val isMaster = KvmState.isMaster.value
     private lateinit var wm: WindowManager
     private val ui = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -89,6 +154,7 @@ class KvmService : Service() {
     // ---- Escravo ----
     @Volatile private var active = false
     @Volatile private var enteredAtMs = 0L
+    @Volatile private var cursorView: CursorView? = null
     private var entry: Edge? = null
     private var masterAddr: InetAddress? = null
     private var lastSession = 0
@@ -106,7 +172,7 @@ class KvmService : Service() {
     // ---- Shizuku ----
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
-            .daemon(false).processNameSuffix("kvm").debuggable(false).version(57)
+            .daemon(false).processNameSuffix("kvm").debuggable(false).version(58)
     }
 
     private val connection = object : ServiceConnection {
@@ -177,6 +243,7 @@ class KvmService : Service() {
                 }
             }
         } else {
+            createCursorOverlay()
             bg.launch {
                 while (isActive) {
                     measure()
@@ -214,6 +281,8 @@ class KvmService : Service() {
         Net.close()
         strips.forEach { runCatching { wm.removeViewImmediate(it) } }
         strips.clear()
+        cursorView?.let { runCatching { wm.removeViewImmediate(it) } }
+        cursorView = null
         runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener) }
         runCatching { cpuLock?.release() }
         runCatching { wifiLock?.release() }
@@ -530,6 +599,71 @@ class KvmService : Service() {
 
     // ------------------------------------------------------------------ ESCRAVO
 
+    private fun createCursorOverlay(): CursorView? {
+        cursorView?.let { return it }
+        if (!Settings.canDrawOverlays(this)) return null
+        return try {
+            val v = CursorView(this).apply {
+                visibility = View.GONE
+            }
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                fitInsetsTypes = 0
+            }
+            wm.addView(v, lp)
+            cursorView = v
+            v
+        } catch (t: Throwable) {
+            KvmState.log("ERRO ao criar cursor visual: ${t.message}")
+            null
+        }
+    }
+
+    private fun showCursor(x: Float, y: Float) {
+        val existing = cursorView
+        if (existing != null) {
+            existing.update(x, y, true)
+            if (existing.visibility != View.VISIBLE) {
+                mainHandler.post { if (active) existing.visibility = View.VISIBLE }
+            }
+            return
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            KvmState.log("escravo sem permissão Sobrepor apps: seta invisível")
+            return
+        }
+        mainHandler.post {
+            if (!active) return@post
+            val v = createCursorOverlay() ?: return@post
+            v.update(x, y, true)
+            v.visibility = View.VISIBLE
+        }
+    }
+
+    private fun moveCursor(x: Float, y: Float) {
+        cursorView?.update(x, y, true)
+    }
+
+    private fun hideCursor() {
+        val v = cursorView ?: return
+        v.update(0f, 0f, false)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            v.visibility = View.GONE
+        } else {
+            mainHandler.post { if (!active) v.visibility = View.GONE }
+        }
+    }
+
     private fun onEnter(
         from: InetAddress,
         masterEdge: Edge,
@@ -582,6 +716,7 @@ class KvmService : Service() {
         enteredAtMs = SystemClock.elapsedRealtime()
         active = true
 
+        showCursor(px, py)
         Net.ack(from, session, screenW, screenH)
         KvmState.log("seta direta XY (${screenW}x${screenH}): borda ${e.label} X=${px.toInt()}, Y=${py.toInt()} (razão ${"%.2f".format(ratio)})")
         KvmState.setStatus("Seta do Mestre ativa")
@@ -618,6 +753,7 @@ class KvmService : Service() {
         }
         px = nx.coerceIn(0f, spanW)
         py = ny.coerceIn(0f, spanH)
+        moveCursor(px, py)
         try {
             priv?.mouseMove(px, py, buttons, wheel, pan, activeDisplayId)
         } catch (_: Throwable) {
@@ -647,6 +783,7 @@ class KvmService : Service() {
         px = 0f
         py = 0f
         push = 0f
+        hideCursor()
         try {
             priv?.mouseExit(exitX, exitY, activeDisplayId)
         } catch (_: Throwable) {

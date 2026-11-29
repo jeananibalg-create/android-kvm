@@ -78,7 +78,7 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(40), dp(20), dp(24))
         }
 
-        root.put(text("Android KVM 5.7", 24f), 0)
+        root.put(text("Android KVM 5.8", 24f), 0)
         ipText = text("", 14f, Color.rgb(102, 187, 106))
         root.put(ipText, 4)
         statusText = text("", 13f, Color.LTGRAY)
@@ -112,13 +112,13 @@ class MainActivity : Activity() {
         root.put(slaveHint, 16)
 
         root.put(button("1. Autorizar Shizuku (Mestre e Escravo)") { requestShizuku() }, 16)
-        btnOverlay = button("2. Permitir sobrepor apps (obrigatório no Mestre)") {
+        btnOverlay = button("2. Permitir sobrepor apps (Mestre e Escravo)") {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         }
         root.put(btnOverlay, 8)
 
         btnToggle = button("") {
-            if (!KvmState.running.value && !Settings.canDrawOverlays(this) && KvmState.isMaster.value) {
+            if (!KvmState.running.value && !Settings.canDrawOverlays(this)) {
                 toast("Ative \"Sobrepor apps\" primeiro")
                 return@button
             }
