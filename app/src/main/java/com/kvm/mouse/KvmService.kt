@@ -136,14 +136,20 @@ class KvmService : Service() {
     // ---- Shizuku ----
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
-            .daemon(false).processNameSuffix("kvm").debuggable(false).version(513)
+            .daemon(false).processNameSuffix("kvm").debuggable(false).version(514)
     }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            priv = IPrivileged.Stub.asInterface(service)
+            val p = IPrivileged.Stub.asInterface(service)
+            priv = p
             KvmState.shizuku.value = true
             KvmState.log("Shizuku: serviço privilegiado conectado")
+            if (!isMaster) {
+                bg.launch {
+                    usingSystemCursor = runCatching { p.syncCursor(0f, 0f, false, activeDisplayId) }.getOrDefault(false)
+                }
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {

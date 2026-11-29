@@ -7,6 +7,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
@@ -31,6 +32,8 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
@@ -141,7 +144,7 @@ private fun resolveInjector(): (InputEvent) -> Unit {
     throw IllegalStateException("InputManager indisponível", last)
 }
 
-/** Ponteiro visual Samsung One UI / Material com margem interna para não cortar bordas/sombra. */
+/** Ponteiro visual Samsung One UI / Material com cantos suaves e cauda compacta. */
 class OneUiPointerView(context: Context) : View(context) {
     private val d = context.resources.displayMetrics.density
     val hotspotPad = (6f * d).toInt().coerceAtLeast(6)
@@ -149,25 +152,31 @@ class OneUiPointerView(context: Context) : View(context) {
     @Volatile var activeCursor = false
 
     private val arrow = Path().apply {
-        moveTo(0.2f * d, 2.2f * d)
-        quadTo(0.15f * d, 0.15f * d, 1.85f * d, 1.35f * d)
-        lineTo(13.4f * d, 11.4f * d)
-        quadTo(14.9f * d, 12.75f * d, 12.95f * d, 13.15f * d)
-        lineTo(9.15f * d, 13.85f * d)
-        quadTo(8.1f * d, 14.05f * d, 8.6f * d, 15.05f * d)
-        lineTo(10.85f * d, 19.65f * d)
-        quadTo(11.45f * d, 20.9f * d, 10.15f * d, 21.45f * d)
-        lineTo(9.05f * d, 21.9f * d)
-        quadTo(7.75f * d, 22.45f * d, 7.2f * d, 21.2f * d)
-        lineTo(5.15f * d, 16.45f * d)
-        quadTo(4.7f * d, 15.4f * d, 3.8f * d, 16.25f * d)
-        lineTo(1.75f * d, 18.15f * d)
-        quadTo(0.15f * d, 19.6f * d, 0.2f * d, 17.55f * d)
+        // Ponta superior arredondada com hotspot em (0, 0)
+        moveTo(0.15f * d, 2.4f * d)
+        quadTo(0.1f * d, 0.1f * d, 2.15f * d, 1.45f * d)
+        // Asa direita ampla estilo One UI
+        lineTo(13.6f * d, 10.6f * d)
+        quadTo(15.2f * d, 11.9f * d, 13.15f * d, 12.45f * d)
+        // Recorte interno direito
+        lineTo(9.35f * d, 13.45f * d)
+        quadTo(8.3f * d, 13.75f * d, 8.85f * d, 14.7f * d)
+        // Cauda curta arredondada
+        lineTo(10.75f * d, 18.0f * d)
+        quadTo(11.45f * d, 19.2f * d, 10.15f * d, 19.8f * d)
+        lineTo(9.1f * d, 20.3f * d)
+        quadTo(7.8f * d, 20.9f * d, 7.15f * d, 19.65f * d)
+        // Recorte interno esquerdo
+        lineTo(5.35f * d, 16.15f * d)
+        quadTo(4.85f * d, 15.15f * d, 3.95f * d, 15.95f * d)
+        // Asa inferior esquerda arredondada
+        lineTo(1.85f * d, 17.8f * d)
+        quadTo(0.1f * d, 19.35f * d, 0.15f * d, 17.1f * d)
         close()
     }
 
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(75, 0, 0, 0)
+        color = Color.argb(72, 0, 0, 0)
         style = Paint.Style.FILL
     }
 
@@ -177,9 +186,9 @@ class OneUiPointerView(context: Context) : View(context) {
     }
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(24, 24, 27)
+        color = Color.rgb(28, 28, 30)
         style = Paint.Style.STROKE
-        strokeWidth = 1.5f * d
+        strokeWidth = 1.55f * d
         strokeJoin = Paint.Join.ROUND
         strokeCap = Paint.Cap.ROUND
     }
@@ -189,7 +198,7 @@ class OneUiPointerView(context: Context) : View(context) {
         val pad = hotspotPad.toFloat()
 
         canvas.save()
-        canvas.translate(pad + 1.1f * d, pad + 1.8f * d)
+        canvas.translate(pad + 1.0f * d, pad + 1.7f * d)
         canvas.drawPath(arrow, shadowPaint)
         canvas.restore()
 
@@ -228,28 +237,20 @@ class PrivilegedService : IPrivileged.Stub() {
     @Volatile private var sysTargetDisplayId = Display.DEFAULT_DISPLAY
     @Volatile private var sysOverlayFailed = false
     @Volatile private var sysOverlayReady = false
+    @Volatile private var sysOverlayType = 0
+    @Volatile private var sysOverlayError: String? = null
 
     private var sysWm: WindowManager? = null
     private var sysView: OneUiPointerView? = null
     private var sysLp: WindowManager.LayoutParams? = null
     private var sysAttachedDisplayId = -1
 
-    private fun obtainSystemContext(displayId: Int): Context? {
-        return runCatching {
-            val atClass = Class.forName("android.app.ActivityThread")
-            val current = runCatching { atClass.getMethod("currentActivityThread").invoke(null) }.getOrNull()
-                ?: atClass.getMethod("systemMain").invoke(null)
-            val baseCtx = atClass.getMethod("getSystemContext").invoke(current) as? Context ?: return null
-            val shellCtx = runCatching {
-                baseCtx.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY)
-            }.getOrDefault(baseCtx)
-            if (displayId > 0) {
-                val dm = shellCtx.getSystemService(DisplayManager::class.java)
-                val disp = dm?.getDisplay(displayId)
-                if (disp != null) return shellCtx.createDisplayContext(disp)
-            }
-            shellCtx
-        }.getOrNull()
+    private fun obtainShellBaseContext(): Context {
+        val atClass = Class.forName("android.app.ActivityThread")
+        val at = runCatching { atClass.getMethod("currentActivityThread").invoke(null) }.getOrNull()
+            ?: atClass.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+        val sysCtx = atClass.getMethod("getSystemContext").invoke(at) as Context
+        return sysCtx.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY)
     }
 
     private fun ensureSystemCursorOnThread(displayId: Int): Boolean {
@@ -260,21 +261,36 @@ class PrivilegedService : IPrivileged.Stub() {
             return true
         }
         removeSystemCursorOnThread()
-        val ctx = obtainSystemContext(displayId) ?: run {
+        val baseShellCtx = try {
+            obtainShellBaseContext()
+        } catch (t: Throwable) {
+            sysOverlayError = "contexto shell: ${t.javaClass.simpleName}: ${t.message}"
             sysOverlayFailed = true
             return false
         }
-        val wm = ctx.getSystemService(WindowManager::class.java) ?: run {
-            sysOverlayFailed = true
-            return false
+        val dispCtx = if (displayId > 0) {
+            val dm = baseShellCtx.getSystemService(DisplayManager::class.java)
+            val disp = dm?.getDisplay(displayId)
+            if (disp != null) baseShellCtx.createDisplayContext(disp) else baseShellCtx
+        } else {
+            baseShellCtx
         }
-        val d = ctx.resources.displayMetrics.density
+
+        val d = dispCtx.resources.displayMetrics.density
         val size = (36f * d).toInt().coerceAtLeast(36)
-        // Camadas de sistema acima do painel de notificações / configurações rápidas
-        val candidateTypes = intArrayOf(2015, 2027, 2024)
+        // Camadas de sistema acima da cortina de notificações / configurações rápidas
+        val candidateTypes = intArrayOf(2015, 2018, 2026, 2027, 2006)
+        var lastErr: Throwable? = null
+
         for (winType in candidateTypes) {
+            val targetCtx = if (Build.VERSION.SDK_INT >= 30) {
+                runCatching { dispCtx.createWindowContext(winType, null) }.getOrDefault(dispCtx)
+            } else {
+                dispCtx
+            }
+            val wm = targetCtx.getSystemService(WindowManager::class.java) ?: continue
             try {
-                val v = OneUiPointerView(ctx).apply {
+                val v = OneUiPointerView(targetCtx).apply {
                     visibility = View.GONE
                 }
                 val lp = WindowManager.LayoutParams(
@@ -288,7 +304,7 @@ class PrivilegedService : IPrivileged.Stub() {
                         WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                     PixelFormat.TRANSLUCENT
                 ).apply {
-                    packageName = ctx.packageName
+                    packageName = "com.android.shell"
                     gravity = Gravity.TOP or Gravity.START
                     x = 0
                     y = 0
@@ -300,11 +316,15 @@ class PrivilegedService : IPrivileged.Stub() {
                 sysView = v
                 sysLp = lp
                 sysAttachedDisplayId = displayId
+                sysOverlayType = winType
+                sysOverlayError = null
                 sysOverlayReady = true
                 return true
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                lastErr = t
             }
         }
+        sysOverlayError = "addView: ${lastErr?.javaClass?.simpleName}: ${lastErr?.message}"
         sysOverlayFailed = true
         sysOverlayReady = false
         return false
@@ -326,6 +346,9 @@ class PrivilegedService : IPrivileged.Stub() {
     private fun applySystemCursorOnThread() {
         val show = sysTargetVisible
         val dispId = sysTargetDisplayId
+        if (!sysOverlayReady && !sysOverlayFailed) {
+            ensureSystemCursorOnThread(dispId)
+        }
         if (!show) {
             val v = sysView ?: return
             v.activeCursor = false
@@ -375,14 +398,14 @@ class PrivilegedService : IPrivileged.Stub() {
         sysTargetY = y
         sysTargetVisible = visible
         sysTargetDisplayId = displayId
-        if (!sysOverlayReady && visible) {
-            val latch = java.util.concurrent.CountDownLatch(1)
+        if (!sysOverlayReady) {
+            val latch = CountDownLatch(1)
             cursorHandler.post {
                 sysDirty.set(false)
                 applySystemCursorOnThread()
                 latch.countDown()
             }
-            runCatching { latch.await(120, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            runCatching { latch.await(150, TimeUnit.MILLISECONDS) }
             return sysOverlayReady
         }
         scheduleSystemCursor(x, y, visible, displayId)
@@ -747,7 +770,13 @@ class PrivilegedService : IPrivileged.Stub() {
                 "FALHA (${t.message})"
             }
         )
-        sb.appendLine("overlay de sistema (painel superior): " + if (sysOverlayReady) "ATIVO" else if (sysOverlayFailed) "FALLBACK APP" else "AGUARDANDO")
+        sb.appendLine(
+            "overlay de sistema (painel superior): " + when {
+                sysOverlayReady -> "ATIVO (tipo=$sysOverlayType)"
+                sysOverlayFailed -> "FALLBACK APP (${sysOverlayError ?: "erro"})"
+                else -> "AGUARDANDO"
+            }
+        )
         sb.appendLine("dispositivos de entrada (getevent -p):")
         try {
             val all = listInputNodes()
