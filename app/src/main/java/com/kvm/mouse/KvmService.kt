@@ -13,6 +13,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.CornerPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -76,32 +77,38 @@ class KvmService : Service() {
         @Volatile var curY = 0f
         @Volatile var activeCursor = false
 
+        private val cornerEffect = CornerPathEffect(1.65f * d)
+
         private val arrow = Path().apply {
             moveTo(0f, 0f)
-            lineTo(0f, 18f * d)
-            lineTo(4.2f * d, 14.2f * d)
-            lineTo(7.2f * d, 20.5f * d)
-            lineTo(9.6f * d, 19.4f * d)
-            lineTo(6.6f * d, 13.1f * d)
-            lineTo(12.2f * d, 13.1f * d)
+            lineTo(0f, 17.6f * d)
+            lineTo(4.4f * d, 13.9f * d)
+            lineTo(7.2f * d, 19.8f * d)
+            lineTo(9.7f * d, 18.6f * d)
+            lineTo(6.9f * d, 12.8f * d)
+            lineTo(12.4f * d, 12.8f * d)
             close()
         }
 
         private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(95, 0, 0, 0)
+            color = Color.argb(75, 0, 0, 0)
             style = Paint.Style.FILL
+            pathEffect = cornerEffect
         }
 
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             style = Paint.Style.FILL
+            pathEffect = cornerEffect
         }
 
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.BLACK
+            color = Color.rgb(28, 28, 30)
             style = Paint.Style.STROKE
-            strokeWidth = 1.4f * d
+            strokeWidth = 1.35f * d
             strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+            pathEffect = cornerEffect
         }
 
         fun update(x: Float, y: Float, show: Boolean) {
