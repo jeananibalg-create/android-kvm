@@ -91,6 +91,7 @@ class KvmService : Service() {
     @Volatile private var grabbed = false
     @Volatile private var pendingSession = 0
     @Volatile private var lastPing = 0L
+    @Volatile private var returnedAtMs = 0L
 
     // ---- Escravo ----
     @Volatile private var active = false
@@ -440,7 +441,7 @@ class KvmService : Service() {
     }
 
     private fun stripLayout(edge: Edge): WindowManager.LayoutParams {
-        val t = (3 * resources.displayMetrics.density).toInt().coerceAtLeast(3)
+        val t = (8 * resources.displayMetrics.density).toInt().coerceAtLeast(8)
         val horizontal = edge == Edge.LEFT || edge == Edge.RIGHT
         return WindowManager.LayoutParams(
             if (horizontal) t else screenW,
@@ -947,7 +948,7 @@ class KvmService : Service() {
             }
         } else {
             // Plano B (sem faixa de borda): estimativa por soma dos movimentos
-            val trackScale = 1.35f
+            val trackScale = 1.85f
             val nx = px + sdx * trackScale
             val ny = py + sdy * trackScale
             val beyond = when (e) {
