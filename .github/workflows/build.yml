@@ -1,38 +1,36 @@
-name: Build GalaxyFlow Sim APK
+name: Build GalaxyFlow Mouse APK
 
 on:
   push:
-    branches: [ "**" ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Baixar código
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Configurar Java 17
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
 
-      - name: Configurar Gradle
+      - name: Aceitar licenças do Android SDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.5
+          gradle-version: 8.7
 
-      - name: Configurar Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Run unit tests & build debug APK
+        run: gradle testDebugUnitTest assembleDebug --no-daemon
 
-      - name: Compilar APK Debug
-        working-directory: GalaxyFlowSim
-        run: gradle assembleDebug --no-daemon
-
-      - name: Enviar APK como Artifact
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GalaxyFlowSim-debug-apk
-          path: GalaxyFlowSim/app/build/outputs/apk/debug/app-debug.apk
-          retention-days: 14
+          name: GalaxyFlowMouse-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
