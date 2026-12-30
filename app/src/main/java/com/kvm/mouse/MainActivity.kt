@@ -3,6 +3,8 @@ package com.kvm.mouse
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -16,6 +18,25 @@ class MainActivity : AppCompatActivity() {
 
     private val shizukuReqCode = 1001
     private lateinit var txtStatus: TextView
+    private lateinit var txtLocalIp: TextView
+    private lateinit var txtConnectedIp: TextView
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val ipUpdater = object : Runnable {
+        override fun run() {
+            val localIp = Net.getLocalIpAddress()
+            txtLocalIp.text = if (localIp.isNotBlank()) "Seu IP local: $localIp" else "Seu IP local: Sem Wi-Fi"
+
+            val peerIp = KvmState.connectedPeerIp.ifBlank { KvmState.targetIp }
+            txtConnectedIp.text = if (peerIp.isNotBlank()) {
+                val label = if (KvmState.isMaster) "Escravo" else "Mestre"
+                "Conectado ($label): $peerIp"
+            } else {
+                "Dispositivo conectado: Aguardando..."
+            }
+            uiHandler.postDelayed(this, 1000)
+        }
+    }
 
     private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode == shizukuReqCode) {
@@ -28,6 +49,9 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         txtStatus = findViewById(R.id.txtStatus)
+        txtLocalIp = findViewById(R.id.txtLocalIp)
+        txtConnectedIp = findViewById(R.id.txtConnectedIp)
+
         val btnShizuku = findViewById<Button>(R.id.btnShizuku)
         val rbMaster = findViewById<RadioButton>(R.id.rbMaster)
         val spEdge = findViewById<Spinner>(R.id.spEdge)
@@ -67,6 +91,8 @@ class MainActivity : AppCompatActivity() {
                 txtStatus.text = "Status: Parado"
             }
         }
+
+        uiHandler.post(ipUpdater)
     }
 
     private fun checkShizuku() {
@@ -82,6 +108,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacks(ipUpdater)
         Shizuku.removeRequestPermissionResultListener(permissionResultListener)
         super.onDestroy()
     }

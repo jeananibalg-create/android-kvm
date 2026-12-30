@@ -23,6 +23,32 @@
         android:textColor="#00E676"
         android:textSize="14sp" />
 
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:background="#121212"
+        android:orientation="vertical"
+        android:padding="12dp">
+
+        <TextView
+            android:id="@+id/txtLocalIp"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Seu IP local: --"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/txtConnectedIp"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Dispositivo conectado: Aguardando..."
+            android:textColor="#00E5FF"
+            android:textSize="14sp" />
+    </LinearLayout>
+
     <Button
         android:id="@+id/btnShizuku"
         android:layout_width="match_parent"
